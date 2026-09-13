@@ -15,6 +15,7 @@
 - `lottery-backend/Dockerfile`
 - `lottery-frontend/Dockerfile`
 - `lottery-frontend/nginx.conf`
+- `analyzer-service/Dockerfile`（单期Top5 / 6期追号策略分析服务）
 
 这套配置的职责是:
 
@@ -270,3 +271,27 @@ docker compose logs --tail=100 nginx
 ```text
 http://你的服务器IP/
 ```
+
+## 13. 分析服务（analyzer）
+
+`analyzer-service/` 是一个独立的 Python 服务，提供「单期Top5」和「6期追号策略」两个 Tab 的接口:
+
+- `POST /api/analyze`: 单期 Top5 分析
+- `POST /api/strategy`: 6期追号策略
+
+Docker 部署时它作为 `analyzer` 服务随 `docker compose up -d --build` 一起启动，
+Nginx 已把 `/analyzer/` 反代到该服务，前端两个新 Tab 无需额外配置。
+
+数据库连接通过环境变量注入（默认值见 `analyzer-service/app.py`）:
+
+- `LOTTERY_DB_HOST`: compose 中默认指向容器网络内的 `mysql`，也可改为外部库地址
+- `LOTTERY_DB_PORT` / `LOTTERY_DB_USER` / `LOTTERY_DB_PASSWORD` / `LOTTERY_DB_NAME`
+
+本地开发时单独启动:
+
+```bash
+cd analyzer-service
+python app.py   # 需要 pymysql: pip install pymysql
+```
+
+服务默认监听 `127.0.0.1:8765`，Vite 开发服务器已配置 `/analyzer` 代理。

@@ -24,6 +24,14 @@
             <el-icon><Operation /></el-icon>
             <span>多日期比较分析</span>
           </el-menu-item>
+          <el-menu-item index="top5">
+            <el-icon><Trophy /></el-icon>
+            <span>单期Top5</span>
+          </el-menu-item>
+          <el-menu-item index="chase">
+            <el-icon><Aim /></el-icon>
+            <span>6期追号策略</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -597,6 +605,26 @@
           </el-row>
         </section>
 
+        <section v-else-if="activeTab === 'top5'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">单期Top5</h2>
+              <p class="page-subtitle">基于同日、同序号、近30天与整体四个维度加权，计算每个位置的 Top5 号码。</p>
+            </div>
+          </div>
+          <Top5Analysis />
+        </section>
+
+        <section v-else-if="activeTab === 'chase'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">6期追号策略</h2>
+              <p class="page-subtitle">从起始期号起连续追 6 期，按名次回测胜率给出推荐名次与追号对照表。</p>
+            </div>
+          </div>
+          <ChaseStrategy />
+        </section>
+
         <section v-else>
           <div class="page-header">
             <div>
@@ -732,7 +760,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Upload } from '@element-plus/icons-vue'
+import { DataAnalysis, Delete, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload } from '@element-plus/icons-vue'
+import Top5Analysis from './components/Top5Analysis.vue'
+import ChaseStrategy from './components/ChaseStrategy.vue'
 
 const formatCurrentDate = () => {
   const now = new Date()
@@ -1649,11 +1679,42 @@ onBeforeUnmount(() => {
 })
 </script>
 
+<style>
+/* 全局主题变量：统一 Element Plus 主色与圆角（仅样式层面，不影响逻辑） */
+:root {
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #6692f1;
+  --el-color-primary-light-5: #92b1f5;
+  --el-color-primary-light-7: #bed0f9;
+  --el-color-primary-light-8: #d3e0fb;
+  --el-color-primary-light-9: #e9effd;
+  --el-color-primary-dark-2: #1e4fbc;
+  --el-border-radius-base: 8px;
+}
+</style>
+
 <style scoped>
+/* ===== 设计变量 ===== */
 .app-shell {
+  --app-primary: #2563eb;
+  --app-primary-deep: #16324f;
+  --app-text-main: #1f2d3d;
+  --app-text-sub: #6b7280;
+  --app-border: #e8ecf2;
+  --app-radius-lg: 14px;
+  --app-radius-md: 10px;
+  --app-radius-sm: 8px;
+  --app-shadow-sm: 0 1px 2px rgba(16, 42, 83, 0.05), 0 2px 8px rgba(16, 42, 83, 0.06);
+  --app-shadow-lg: 0 6px 16px rgba(16, 42, 83, 0.08), 0 16px 40px rgba(16, 42, 83, 0.1);
+
   min-height: 100vh;
+  color: var(--app-text-main);
+  font-family: "Helvetica Neue", Helvetica, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   background:
-    radial-gradient(circle at top left, rgba(64, 158, 255, 0.12), transparent 28%),
+    radial-gradient(circle at top left, rgba(37, 99, 235, 0.09), transparent 30%),
+    radial-gradient(circle at top right, rgba(14, 165, 233, 0.07), transparent 26%),
     linear-gradient(180deg, #f7f9fc 0%, #eef3f9 100%);
 }
 
@@ -1661,79 +1722,162 @@ onBeforeUnmount(() => {
   min-height: 100vh;
 }
 
+/* ===== 侧边栏 ===== */
 .sidebar {
+  position: relative;
+  z-index: 5;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid #e4e7ed;
-  background: linear-gradient(180deg, #16324f 0%, #1f4d78 100%);
+  border-right: none;
+  background: linear-gradient(180deg, #142c47 0%, #1c4269 55%, #1f4d78 100%);
+  box-shadow: 2px 0 12px rgba(10, 31, 57, 0.16);
   color: #fff;
 }
 
 .brand-block {
-  padding: 28px 22px 20px;
+  position: relative;
+  padding: 26px 20px 18px;
+  margin-bottom: 8px;
+}
+
+.brand-block::after {
+  content: "";
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0.04));
 }
 
 .brand-title {
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 700;
   line-height: 1.2;
+  letter-spacing: 0.5px;
 }
 
 .brand-subtitle {
-  margin-top: 8px;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.72);
+  margin-top: 6px;
+  font-size: 12.5px;
+  letter-spacing: 2px;
+  color: rgba(255, 255, 255, 0.62);
 }
 
 .nav-menu {
+  --el-menu-item-height: 46px;
+  padding: 8px 10px 18px;
   border-right: none;
   background: transparent;
 }
 
 :deep(.nav-menu .el-menu-item) {
-  color: rgba(255, 255, 255, 0.82);
+  margin: 4px 0;
+  border-radius: var(--app-radius-sm);
+  color: rgba(255, 255, 255, 0.78);
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+:deep(.nav-menu .el-menu-item .el-icon) {
+  margin-right: 10px;
+  font-size: 17px;
 }
 
 :deep(.nav-menu .el-menu-item:hover) {
   background-color: rgba(255, 255, 255, 0.1);
+  color: #fff;
 }
 
 :deep(.nav-menu .el-menu-item.is-active) {
-  color: #ffffff;
-  background: linear-gradient(90deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.08));
+  position: relative;
+  color: #fff;
+  font-weight: 600;
+  background: linear-gradient(90deg, rgba(90, 156, 255, 0.4), rgba(90, 156, 255, 0.12));
+  box-shadow: inset 0 0 0 1px rgba(124, 184, 255, 0.28);
 }
 
+:deep(.nav-menu .el-menu-item.is-active)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 3px;
+  border-radius: 3px;
+  background: #7cb8ff;
+}
+
+/* ===== 主区域与页头 ===== */
 .main-panel {
-  padding: 24px;
+  padding: 28px 32px 44px;
 }
 
 .page-header {
-  margin-bottom: 16px;
+  position: relative;
+  margin-bottom: 20px;
+  padding-left: 14px;
+}
+
+.page-header::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 4px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, var(--app-primary), #6ea8ff);
 }
 
 .page-title {
   margin: 0;
-  font-size: 28px;
+  font-size: 24px;
   font-weight: 700;
-  color: #223046;
+  letter-spacing: 0.3px;
+  color: var(--app-text-main);
 }
 
 .page-subtitle {
-  margin: 8px 0 0;
-  color: #6b7280;
-  font-size: 14px;
+  margin: 6px 0 0;
+  color: var(--app-text-sub);
+  font-size: 13.5px;
+}
+
+/* ===== 卡片 ===== */
+:deep(.el-card) {
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-sm);
+  transition: box-shadow 0.25s ease, transform 0.25s ease;
+}
+
+:deep(.el-card:hover) {
+  box-shadow: var(--app-shadow-lg);
+  transform: translateY(-2px);
+}
+
+:deep(.el-card__header) {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--app-border);
+  background: linear-gradient(180deg, #fbfcfe, #f6f8fb);
+  font-weight: 600;
+  color: #273444;
+}
+
+:deep(.el-card__body) {
+  padding: 16px 18px;
 }
 
 .toolbar-row,
 .table-row {
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 
 .toolbar-content {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 16px;
+  gap: 14px 18px;
   flex-wrap: wrap;
 }
 
@@ -1744,17 +1888,35 @@ onBeforeUnmount(() => {
 .delete-area {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 
-.upload-hint,
-.analyze-hint,
-.label,
-.empty-text,
-.summary-text {
-  color: #909399;
+.label {
+  color: #55627a;
   font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.upload-hint,
+.analyze-hint {
+  color: #98a2b3;
+  font-size: 12.5px;
+}
+
+.empty-text {
+  color: #98a2b3;
+  font-size: 13px;
+}
+
+.summary-text {
+  color: #2f3f5c;
+  font-size: 13.5px;
+  padding: 10px 14px;
+  border: 1px solid #d9e6fb;
+  border-radius: var(--app-radius-md);
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.06), rgba(37, 99, 235, 0.02));
 }
 
 .dialog-tip {
@@ -1763,23 +1925,30 @@ onBeforeUnmount(() => {
 }
 
 .date-prefix-info {
-  margin-bottom: 12px;
-  color: #409eff;
-  font-size: 14px;
+  display: inline-block;
+  margin-bottom: 14px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  color: var(--app-primary);
+  font-size: 13px;
+  background: rgba(37, 99, 235, 0.08);
 }
 
 .analyze-row {
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 
 .issue-list {
   display: flex;
   flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .issue-tag {
-  margin-right: 4px;
-  margin-bottom: 4px;
+  margin: 0 6px 4px 0;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  letter-spacing: 0.2px;
 }
 
 .history-rule-cell {
@@ -1789,13 +1958,15 @@ onBeforeUnmount(() => {
 }
 
 .history-rule-cell-warning {
-  background-color: #fff3bf;
+  background-color: #fff8e8;
+  box-shadow: inset 3px 0 0 #f7ba2a;
 }
 
 .pseudo-issue-tag {
-  color: #fff;
-  background-color: #f56c6c;
-  border-color: #f56c6c;
+  color: #d9464b;
+  background-color: #fef0f0;
+  border: 1px dashed #f89898;
+  cursor: help;
 }
 
 .card-header {
@@ -1827,12 +1998,34 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--app-border);
 }
 
+/* ===== 表格 ===== */
 .table-scroll {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: #c9d4e3 transparent;
+}
+
+.table-scroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.table-scroll::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: #c9d4e3;
+}
+
+.table-scroll::-webkit-scrollbar-thumb:hover {
+  background: #aebdd1;
+}
+
+.table-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .table-scroll :deep(.el-table) {
@@ -1843,6 +2036,63 @@ onBeforeUnmount(() => {
   min-width: 1120px;
 }
 
+:deep(.el-table) {
+  --el-table-border-color: var(--app-border);
+  --el-table-header-bg-color: #f4f7fb;
+  --el-table-header-text-color: #4a5668;
+  --el-table-row-hover-bg-color: #f0f6ff;
+  font-size: 13.5px;
+  border-radius: var(--app-radius-md);
+}
+
+:deep(.el-table th.el-table__cell) {
+  padding: 10px 0;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+
+:deep(.el-table .el-table__cell) {
+  padding: 9px 0;
+}
+
+:deep(.el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell) {
+  background: #fafbfd;
+}
+
+:deep(.el-table .el-tag) {
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+/* ===== 对话框 ===== */
+:deep(.el-dialog) {
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-lg);
+}
+
+:deep(.el-dialog__header) {
+  padding: 18px 22px 14px;
+  margin-right: 0;
+  border-bottom: 1px solid var(--app-border);
+}
+
+:deep(.el-dialog__title) {
+  font-size: 16px;
+  font-weight: 600;
+  color: #273444;
+}
+
+:deep(.el-dialog__body) {
+  padding: 18px 22px;
+}
+
+:deep(.el-dialog__footer) {
+  padding: 14px 22px 18px;
+  border-top: 1px solid var(--app-border);
+  background: #fbfcfe;
+}
+
+/* ===== 比较分析 ===== */
 .placeholder-card {
   min-height: 220px;
 }
@@ -1852,8 +2102,90 @@ onBeforeUnmount(() => {
   margin-bottom: 16px;
 }
 
+.compare-summary-row :deep(.el-statistic) {
+  padding: 14px 16px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-md);
+  background: linear-gradient(180deg, #f8fbff, #f3f7fc);
+}
+
+.compare-summary-row :deep(.el-statistic__head) {
+  color: var(--app-text-sub);
+  font-size: 13px;
+}
+
+.compare-summary-row :deep(.el-statistic__number) {
+  color: var(--app-primary-deep);
+  font-weight: 700;
+}
+
 .compare-collapse {
   margin-top: 12px;
+}
+
+:deep(.compare-collapse .el-collapse-item__header) {
+  font-weight: 500;
+  color: #273444;
+}
+
+:deep(.compare-collapse .el-collapse-item__header:hover) {
+  color: var(--app-primary);
+}
+
+:deep(.compare-collapse .el-collapse-item__wrap) {
+  background: #fcfdff;
+}
+
+:deep(.history-view-tabs .el-tabs__item) {
+  font-weight: 500;
+}
+
+:deep(.history-view-tabs .el-tabs__nav-wrap::after) {
+  height: 1px;
+  background-color: var(--app-border);
+}
+
+/* ===== 入场动效 ===== */
+@keyframes app-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.page-header,
+.toolbar-row,
+.analyze-row,
+.table-row {
+  animation: app-fade-up 0.28s ease both;
+}
+
+.toolbar-row {
+  animation-delay: 0.04s;
+}
+
+.analyze-row,
+.table-row {
+  animation-delay: 0.08s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-header,
+  .toolbar-row,
+  .analyze-row,
+  .table-row {
+    animation: none;
+  }
+
+  :deep(.el-card),
+  :deep(.el-card:hover) {
+    transition: none;
+    transform: none;
+  }
 }
 
 @media (max-width: 960px) {

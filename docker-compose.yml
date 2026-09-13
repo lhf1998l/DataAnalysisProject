@@ -40,6 +40,23 @@ services:
     expose:
       - "8080"
 
+  analyzer:
+    build:
+      context: ./analyzer-service
+    container_name: lottery-analyzer
+    restart: always
+    environment:
+      TZ: Asia/Shanghai
+      HOST: 0.0.0.0
+      PORT: 8765
+      LOTTERY_DB_HOST: ${LOTTERY_DB_HOST:-mysql}
+      LOTTERY_DB_PORT: ${LOTTERY_DB_PORT:-3306}
+      LOTTERY_DB_USER: ${LOTTERY_DB_USER:-root}
+      LOTTERY_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      LOTTERY_DB_NAME: ${LOTTERY_DB_NAME:-lottery_db}
+    expose:
+      - "8765"
+
   nginx:
     build:
       context: ./lottery-frontend
@@ -47,5 +64,6 @@ services:
     restart: always
     depends_on:
       - backend
+      - analyzer
     ports:
       - "80:80"

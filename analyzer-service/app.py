@@ -1,0 +1,1088 @@
+from __future__ import annotations
+
+import json
+import os
+from calendar import monthrange
+from datetime import date, timedelta
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
+
+import pymysql
+
+
+DB_CONFIG = {
+    "host": os.getenv("LOTTERY_DB_HOST", "81.71.97.153"),
+    "port": int(os.getenv("LOTTERY_DB_PORT", "3306")),
+    "user": os.getenv("LOTTERY_DB_USER", "root"),
+    "password": os.getenv("LOTTERY_DB_PASSWORD", "123456"),
+    "database": os.getenv("LOTTERY_DB_NAME", "lottery_db"),
+    "charset": "utf8mb4",
+    "connect_timeout": 10,
+    "read_timeout": 60,
+    "cursorclass": pymysql.cursors.DictCursor,
+}
+
+BALLS = [f"ball_{i}" for i in range(1, 11)]
+POSITION_WEIGHTS = {
+    "same_day": 0.10,
+    "same_seq": 0.40,
+    "recent_30d": 0.30,
+    "overall": 0.20,
+}
+
+
+class InputError(ValueError):
+    pass
+
+
+def previous_months(yyyymm: str, count: int) -> list[str]:
+    year = int(yyyymm[:4])
+    month = int(yyyymm[4:6])
+    months: list[str] = []
+    for _ in range(count):
+        month -= 1
+        if month == 0:
+            year -= 1
+            month = 12
+        months.append(f"{year:04d}{month:02d}")
+    return list(reversed(months))
+
+
+STRATEGY_LOOKBACK_LABELS = {
+    "recent_1m": "近一个月",
+    "recent_2m": "近两个月",
+    "previous_month": "上个月",
+}
+
+
+def move_months(value: date, offset: int) -> date:
+    month_index = value.year * 12 + value.month - 1 + offset
+    year, month_index = divmod(month_index, 12)
+    month = month_index + 1
+    day = min(value.day, monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def strategy_lookback_range(target_date: date, lookback_mode: str) -> tuple[date, date]:
+    if lookback_mode not in STRATEGY_LOOKBACK_LABELS:
+        raise InputError("回看范围无效")
+
+    end_date = target_date - timedelta(days=1)
+    if lookback_mode == "previous_month":
+        current_month_start = target_date.replace(day=1)
+        return move_months(current_month_start, -1), current_month_start - timedelta(days=1)
+
+    month_count = 1 if lookback_mode == "recent_1m" else 2
+    return move_months(target_date, -month_count), end_date
+
+
+def months_between(start_date: date, end_date: date) -> list[str]:
+    months: list[str] = []
+    cursor = start_date.replace(day=1)
+    end_month = end_date.replace(day=1)
+    while cursor <= end_month:
+        months.append(cursor.strftime("%Y%m"))
+        cursor = move_months(cursor, 1)
+    return months
+
+
+def validate_issue(issue_no: str) -> None:
+    if len(issue_no) < 11 or not issue_no.isdigit():
+        raise InputError("invalid issue format, e.g. 20260901661")
+    year, month, day = int(issue_no[:4]), int(issue_no[4:6]), int(issue_no[6:8])
+    if not (1 <= month <= 12):
+        raise InputError("issue month invalid")
+    if not (1 <= day <= monthrange(year, month)[1]):
+        raise InputError("issue date invalid")
+
+
+def connect():
+    return pymysql.connect(**DB_CONFIG)
+
+
+def position_count_sql(where_sql: str) -> str:
+    parts = []
+    for idx, ball in enumerate(BALLS, start=1):
+        parts.append(
+            f"""
+            SELECT {idx} AS position, {ball} AS value, COUNT(*) AS cnt
+            FROM lottery_record
+            WHERE {where_sql}
+            GROUP BY {ball}
+            """
+        )
+    return " UNION ALL ".join(parts)
+
+
+def fetch_counts(cur, where_sql: str, params: tuple[Any, ...]) -> dict[int, dict[int, int]]:
+    cur.execute(position_count_sql(where_sql), params * len(BALLS))
+    counts = {pos: {val: 0 for val in range(1, 11)} for pos in range(1, 11)}
+    for row in cur.fetchall():
+        counts[int(row["position"])][int(row["value"])] = int(row["cnt"])
+    return counts
+
+
+def empty_counts() -> dict[int, dict[int, int]]:
+    return {pos: {val: 0 for val in range(1, 11)} for pos in range(1, 11)}
+
+
+def add_row_counts(counts: dict[int, dict[int, int]], row: dict[str, Any]) -> None:
+    for pos in range(1, 11):
+        counts[pos][int(row[f"ball_{pos}"])] += 1
+
+
+def add_counts_into(
+    target: dict[int, dict[int, int]],
+    source: dict[int, dict[int, int]],
+) -> None:
+    for pos in range(1, 11):
+        target_pos = target[pos]
+        source_pos = source[pos]
+        for value in range(1, 11):
+            target_pos[value] += source_pos[value]
+
+
+def date_range_counts(
+    daily_counts: dict[date, dict[int, dict[int, int]]],
+    start_date: date,
+    end_date: date,
+    day_of_month: int | None = None,
+) -> dict[int, dict[int, int]]:
+    counts = empty_counts()
+    cursor = start_date
+    while cursor <= end_date:
+        if day_of_month is None or cursor.day == day_of_month:
+            source = daily_counts.get(cursor)
+            if source:
+                add_counts_into(counts, source)
+        cursor += timedelta(days=1)
+    return counts
+
+
+def count_projection() -> str:
+    return ", ".join(
+        f"COALESCE(SUM({ball} = {value}), 0) AS p{position}v{value}"
+        for position, ball in enumerate(BALLS, start=1)
+        for value in range(1, 11)
+    )
+
+
+def counts_from_aggregate(row: dict[str, Any] | None) -> dict[int, dict[int, int]]:
+    counts = empty_counts()
+    if not row:
+        return counts
+    for position in range(1, 11):
+        for value in range(1, 11):
+            counts[position][value] = int(row.get(f"p{position}v{value}") or 0)
+    return counts
+
+
+def fetch_backtest_aggregates(
+    cur,
+    start_date: str,
+    end_date_exclusive: str,
+    seq_values: list[str],
+) -> tuple[dict[date, dict[int, dict[int, int]]], dict[str, dict[date, dict[int, dict[int, int]]]]]:
+    projection = count_projection()
+    cur.execute(
+        f"""
+        SELECT LEFT(issue_no, 8) AS issue_date, {projection}
+        FROM lottery_record
+        WHERE issue_no >= %s AND issue_no < %s
+        GROUP BY LEFT(issue_no, 8)
+        """,
+        (start_date, end_date_exclusive),
+    )
+    daily_counts = {}
+    for row in cur.fetchall():
+        issue_date = row["issue_date"]
+        row_date = date(int(issue_date[:4]), int(issue_date[4:6]), int(issue_date[6:8]))
+        daily_counts[row_date] = counts_from_aggregate(row)
+
+    daily_seq_counts = {seq: {} for seq in seq_values}
+    placeholders = ",".join(["%s"] * len(seq_values))
+    cur.execute(
+        f"""
+        SELECT LEFT(issue_no, 8) AS issue_date, SUBSTRING(issue_no, 9) AS seq,
+               {projection}
+        FROM lottery_record
+        WHERE issue_no >= %s AND issue_no < %s
+          AND SUBSTRING(issue_no, 9) IN ({placeholders})
+        GROUP BY LEFT(issue_no, 8), SUBSTRING(issue_no, 9)
+        """,
+        (start_date, end_date_exclusive, *seq_values),
+    )
+    for row in cur.fetchall():
+        issue_date = row["issue_date"]
+        row_date = date(int(issue_date[:4]), int(issue_date[4:6]), int(issue_date[6:8]))
+        daily_seq_counts[str(row["seq"])][row_date] = counts_from_aggregate(row)
+    return daily_counts, daily_seq_counts
+
+
+def fetch_strategy_counts(
+    cur,
+    lookback_start: str,
+    lookback_end_exclusive: str,
+    recent_start: str,
+    recent_end_exclusive: str,
+    target_day: str,
+    seq_values: list[str],
+) -> tuple[
+    dict[int, dict[int, int]],
+    dict[int, dict[int, int]],
+    dict[int, dict[int, int]],
+    dict[str, dict[int, dict[int, int]]],
+]:
+    projection = count_projection()
+    scope_queries = [
+        (
+            "same_day",
+            "issue_no >= %s AND issue_no < %s AND SUBSTRING(issue_no, 7, 2) = %s",
+            (lookback_start, lookback_end_exclusive, target_day),
+        ),
+        (
+            "recent_30d",
+            "issue_no >= %s AND issue_no < %s",
+            (recent_start, recent_end_exclusive),
+        ),
+        (
+            "overall",
+            "issue_no >= %s AND issue_no < %s",
+            (lookback_start, lookback_end_exclusive),
+        ),
+    ]
+    scope_sql = []
+    scope_params: list[Any] = []
+    for scope, where_sql, params in scope_queries:
+        scope_sql.append(f"SELECT %s AS scope, {projection} FROM lottery_record WHERE {where_sql}")
+        scope_params.extend([scope, *params])
+    cur.execute(" UNION ALL ".join(scope_sql), tuple(scope_params))
+    aggregates = {row["scope"]: counts_from_aggregate(row) for row in cur.fetchall()}
+
+    placeholders = ",".join(["%s"] * len(seq_values))
+    cur.execute(
+        f"""
+        SELECT SUBSTRING(issue_no, 9) AS seq, {projection}
+        FROM lottery_record
+        WHERE issue_no >= %s
+          AND issue_no < %s
+          AND SUBSTRING(issue_no, 9) IN ({placeholders})
+        GROUP BY SUBSTRING(issue_no, 9)
+        """,
+        (lookback_start, lookback_end_exclusive, *seq_values),
+    )
+    same_seq_counts = {
+        seq: counts_from_aggregate(None)
+        for seq in seq_values
+    }
+    for row in cur.fetchall():
+        same_seq_counts[str(row["seq"])] = counts_from_aggregate(row)
+
+    return (
+        aggregates["same_day"],
+        aggregates["recent_30d"],
+        aggregates["overall"],
+        same_seq_counts,
+    )
+
+
+def fetch_counts_for_sequences(
+    cur,
+    start_month: str,
+    end_month: str,
+    seq_values: list[str],
+) -> dict[str, dict[int, dict[int, int]]]:
+    if not seq_values:
+        return {}
+
+    placeholders = ",".join(["%s"] * len(seq_values))
+    parts = []
+    params: list[Any] = []
+    for idx, ball in enumerate(BALLS, start=1):
+        parts.append(
+            f"""
+            SELECT SUBSTRING(issue_no, 9) AS seq, {idx} AS position, {ball} AS value, COUNT(*) AS cnt
+            FROM lottery_record
+            WHERE issue_no >= %s
+              AND issue_no < %s
+              AND SUBSTRING(issue_no, 9) IN ({placeholders})
+            GROUP BY SUBSTRING(issue_no, 9), {ball}
+            """
+        )
+        params.extend([start_month, end_month, *seq_values])
+
+    cur.execute(" UNION ALL ".join(parts), tuple(params))
+    counts = {seq: empty_counts() for seq in seq_values}
+    for row in cur.fetchall():
+        seq = str(row["seq"])
+        counts.setdefault(seq, empty_counts())[int(row["position"])][int(row["value"])] = int(row["cnt"])
+    return counts
+
+
+def load_strategy_context(
+    issue_no: str,
+    lookback_mode: str,
+    chase_count: int,
+) -> dict[str, Any]:
+    issue_no = issue_no.strip()
+    validate_issue(issue_no)
+    chase_count = min(max(int(chase_count), 1), 12)
+
+    target_date = date(int(issue_no[:4]), int(issue_no[4:6]), int(issue_no[6:8]))
+    target_day = issue_no[6:8]
+    target_seq = int(issue_no[8:])
+    seq_values = [format_sequence(target_seq + offset) for offset in range(chase_count)]
+
+    lookback_start_date, lookback_end_date = strategy_lookback_range(target_date, lookback_mode)
+    recent_start_date = target_date - timedelta(days=31)
+    recent_end_date = target_date - timedelta(days=1)
+    months = months_between(lookback_start_date, lookback_end_date)
+    backtest_start_date = lookback_start_date
+    candidate_date = lookback_start_date
+    while candidate_date <= lookback_end_date:
+        historical_start, _ = strategy_lookback_range(candidate_date, lookback_mode)
+        backtest_start_date = min(backtest_start_date, historical_start)
+        backtest_start_date = min(backtest_start_date, candidate_date - timedelta(days=31))
+        candidate_date += timedelta(days=1)
+
+    issue_rows: dict[str, dict[str, Any]] = {}
+    chase_windows: dict[str, dict[int, dict[str, Any]]] = {}
+    backtest_rows: list[dict[str, Any]] = []
+    daily_counts: dict[date, dict[int, dict[int, int]]] = {}
+    daily_seq_counts: dict[str, dict[date, dict[int, dict[int, int]]]] = {}
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            daily_counts, daily_seq_counts = fetch_backtest_aggregates(
+                cur,
+                backtest_start_date.strftime("%Y%m%d"),
+                target_date.strftime("%Y%m%d"),
+                seq_values,
+            )
+            overall_counts = date_range_counts(daily_counts, lookback_start_date, lookback_end_date)
+            same_day_counts = date_range_counts(
+                daily_counts, lookback_start_date, lookback_end_date, int(target_day)
+            )
+            recent_30d_counts = date_range_counts(daily_counts, recent_start_date, recent_end_date)
+            same_seq_counts_map = {
+                seq: date_range_counts(daily_seq_counts[seq], lookback_start_date, lookback_end_date)
+                for seq in seq_values
+            }
+
+            cur.execute(
+                f"""
+                SELECT LEFT(issue_no, 6) AS month, COUNT(*) AS records,
+                       COUNT(DISTINCT LEFT(issue_no, 8)) AS days,
+                       MIN(issue_no) AS min_issue, MAX(issue_no) AS max_issue
+                FROM lottery_record
+                WHERE issue_no >= %s AND issue_no < %s
+                GROUP BY LEFT(issue_no, 6)
+                ORDER BY month
+                """,
+                (
+                    lookback_start_date.strftime("%Y%m%d"),
+                    (lookback_end_date + timedelta(days=1)).strftime("%Y%m%d"),
+                ),
+            )
+            coverage = cur.fetchall()
+
+            placeholders = ",".join(["%s"] * len(seq_values))
+            cur.execute(
+                f"""
+                SELECT issue_no, {",".join(BALLS)}
+                FROM lottery_record
+                WHERE issue_no IN ({placeholders})
+                """,
+                tuple(f"{issue_no[:8]}{seq}" for seq in seq_values),
+            )
+            for row in cur.fetchall():
+                issue_rows[row["issue_no"]] = row
+
+            cur.execute(
+                f"""
+                SELECT issue_no, {",".join(BALLS)}
+                FROM lottery_record
+                WHERE issue_no >= %s
+                  AND issue_no < %s
+                  AND SUBSTRING(issue_no, 9) IN ({placeholders})
+                ORDER BY issue_no
+                """,
+                (
+                    lookback_start_date.strftime("%Y%m%d"),
+                    (lookback_end_date + timedelta(days=1)).strftime("%Y%m%d"),
+                    *seq_values,
+                ),
+            )
+            backtest_rows = cur.fetchall()
+
+    lookback_start = lookback_start_date.strftime("%Y%m%d")
+    lookback_end_exclusive = (lookback_end_date + timedelta(days=1)).strftime("%Y%m%d")
+    for row in backtest_rows:
+        issue = row["issue_no"]
+        if lookback_start <= issue < lookback_end_exclusive:
+            seq_num = int(issue[8:])
+            offset = seq_num - target_seq
+            if 0 <= offset < chase_count:
+                chase_windows.setdefault(issue[:8], {})[offset] = row
+
+    analogs = [
+        issue_rows[issue]
+        for issue in (f"{month}{target_day}{format_sequence(target_seq)}" for month in months)
+        if issue in issue_rows
+    ]
+
+    return {
+        "issue_no": issue_no,
+        "target_seq": f"{target_seq}",
+        "months": months,
+        "lookback_mode": lookback_mode,
+        "lookback_label": STRATEGY_LOOKBACK_LABELS[lookback_mode],
+        "lookback_range": {
+            "start": lookback_start_date.strftime("%Y%m%d"),
+            "end": lookback_end_date.strftime("%Y%m%d"),
+        },
+        "recent_range": {
+            "start": recent_start_date.strftime("%Y%m%d"),
+            "end": recent_end_date.strftime("%Y%m%d"),
+        },
+        "same_day_counts": same_day_counts,
+        "recent_30d_counts": recent_30d_counts,
+        "overall_counts": overall_counts,
+        "same_seq_counts_map": same_seq_counts_map,
+        "coverage": coverage,
+        "analogs": analogs,
+        "actual": issue_rows.get(issue_no),
+        "issue_rows": issue_rows,
+        "chase_windows": chase_windows,
+        "backtest_rows": backtest_rows,
+        "daily_counts": daily_counts,
+        "daily_seq_counts": daily_seq_counts,
+    }
+
+
+def component_scores(counts: dict[int, dict[int, int]]) -> dict[int, dict[int, float]]:
+    scores = {pos: {} for pos in range(1, 11)}
+    for pos, value_counts in counts.items():
+        max_count = max(value_counts.values()) or 1
+        for value, cnt in value_counts.items():
+            scores[pos][value] = cnt / max_count * 100
+    return scores
+
+
+def build_position_base(issue_no: str, months_back: int = 3, include_analogs: bool = True) -> dict[str, Any]:
+    issue_no = issue_no.strip()
+    validate_issue(issue_no)
+    months_back = min(max(int(months_back), 1), 6)
+
+    target_date = date(int(issue_no[:4]), int(issue_no[4:6]), int(issue_no[6:8]))
+    target_month = issue_no[:6]
+    target_day = issue_no[6:8]
+    target_seq = issue_no[8:]
+
+    months = previous_months(target_month, months_back)
+    start_month = months[0]
+    end_month = target_month
+    range_where = "issue_no >= %s AND issue_no < %s"
+    range_params = (start_month, end_month)
+
+    recent_start = (target_date - timedelta(days=31)).strftime("%Y%m%d")
+    recent_end = (target_date - timedelta(days=1)).strftime("%Y%m%d")
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            same_day_counts = fetch_counts(
+                cur,
+                f"{range_where} AND SUBSTRING(issue_no, 7, 2) = %s",
+                (*range_params, target_day),
+            )
+            recent_30d_counts = fetch_counts(
+                cur,
+                "LEFT(issue_no, 8) BETWEEN %s AND %s",
+                (recent_start, recent_end),
+            )
+            overall_counts = fetch_counts(cur, range_where, range_params)
+
+            cur.execute(
+                """
+                SELECT LEFT(issue_no, 6) AS month, COUNT(*) AS records,
+                       COUNT(DISTINCT LEFT(issue_no, 8)) AS days,
+                       MIN(issue_no) AS min_issue, MAX(issue_no) AS max_issue
+                FROM lottery_record
+                WHERE issue_no >= %s AND issue_no < %s
+                GROUP BY LEFT(issue_no, 6)
+                ORDER BY month
+                """,
+                range_params,
+            )
+            coverage = cur.fetchall()
+
+            analogs = []
+            if include_analogs:
+                cur.execute(
+                    f"""
+                    SELECT issue_no, {",".join(BALLS)}
+                    FROM lottery_record
+                    WHERE issue_no IN ({",".join(["%s"] * months_back)})
+                    ORDER BY issue_no
+                    """,
+                    tuple(f"{month}{target_day}{target_seq}" for month in months),
+                )
+                analogs = cur.fetchall()
+
+            cur.execute(
+                f"SELECT issue_no, {','.join(BALLS)} FROM lottery_record WHERE issue_no = %s",
+                (issue_no,),
+            )
+            actual = cur.fetchone()
+
+    return {
+        "issue_no": issue_no,
+        "target_seq": target_seq,
+        "months": months,
+        "start_month": start_month,
+        "end_month": end_month,
+        "recent_range": {"start": recent_start, "end": recent_end},
+        "same_day_counts": same_day_counts,
+        "recent_30d_counts": recent_30d_counts,
+        "overall_counts": overall_counts,
+        "coverage": coverage,
+        "analogs": analogs,
+        "actual": actual,
+    }
+
+
+def assemble_position_analysis(
+    base: dict[str, Any],
+    same_seq_counts: dict[int, dict[int, int]],
+    actual: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    actual_row = base["actual"] if actual is None else actual
+    components = {
+        "same_day": component_scores(base["same_day_counts"]),
+        "same_seq": component_scores(same_seq_counts),
+        "recent_30d": component_scores(base["recent_30d_counts"]),
+        "overall": component_scores(base["overall_counts"]),
+    }
+
+    positions = []
+    for pos in range(1, 11):
+        ranked = []
+        for value in range(1, 11):
+            breakdown = {key: round(components[key][pos][value], 2) for key in POSITION_WEIGHTS}
+            score = sum(breakdown[key] * POSITION_WEIGHTS[key] for key in POSITION_WEIGHTS)
+            ranked.append(
+                {
+                    "value": value,
+                    "score": round(score, 2),
+                    "counts": {
+                        "same_day": base["same_day_counts"][pos][value],
+                        "same_seq": same_seq_counts[pos][value],
+                        "recent_30d": base["recent_30d_counts"][pos][value],
+                        "overall": base["overall_counts"][pos][value],
+                    },
+                    "breakdown": breakdown,
+                    "actual_hit": bool(actual_row and actual_row[f"ball_{pos}"] == value),
+                }
+            )
+        ranked.sort(key=lambda item: (-item["score"], item["value"]))
+        positions.append({"position": pos, "top5": ranked[:5]})
+
+    return {
+        "issue_no": base["issue_no"],
+        "target_seq": base["target_seq"],
+        "recent_range": base["recent_range"],
+        "months": base["months"],
+        "weights": POSITION_WEIGHTS,
+        "coverage": base["coverage"],
+        "analogs": base["analogs"],
+        "actual": actual_row,
+        "positions": positions,
+    }
+
+
+def build_position_analysis(issue_no: str, months_back: int = 3) -> dict[str, Any]:
+    base = build_position_base(issue_no, months_back, include_analogs=True)
+    target_seq = base["target_seq"]
+    with connect() as conn:
+        with conn.cursor() as cur:
+            same_seq_counts = fetch_counts(
+                cur,
+                "issue_no >= %s AND issue_no < %s AND SUBSTRING(issue_no, 9) = %s",
+                (base["start_month"], base["end_month"], target_seq),
+            )
+    return assemble_position_analysis(base, same_seq_counts)
+
+
+def format_sequence(seq_num: int) -> str:
+    return f"{seq_num:03d}" if seq_num < 1000 else str(seq_num)
+
+
+def consecutive_issue_nos(issue_no: str, count: int) -> list[str]:
+    date_prefix = issue_no[:8]
+    seq_start = int(issue_no[8:])
+    return [f"{date_prefix}{format_sequence(seq_start + offset)}" for offset in range(count)]
+
+
+def fetch_actuals(issue_nos: list[str]) -> dict[str, dict[str, Any]]:
+    if not issue_nos:
+        return {}
+    placeholders = ",".join(["%s"] * len(issue_nos))
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT issue_no, {','.join(BALLS)} FROM lottery_record WHERE issue_no IN ({placeholders})",
+                tuple(issue_nos),
+            )
+            return {row["issue_no"]: row for row in cur.fetchall()}
+
+
+def position_top5_map(analysis: dict[str, Any]) -> dict[int, list[int]]:
+    return {
+        pos["position"]: [item["value"] for item in pos["top5"]]
+        for pos in analysis["positions"]
+    }
+
+
+def position_avg_scores(analyses: list[dict[str, Any]]) -> dict[int, float]:
+    scores = {pos: [] for pos in range(1, 11)}
+    for analysis in analyses:
+        for position in analysis["positions"]:
+            scores[position["position"]].append(
+                sum(item["score"] for item in position["top5"]) / len(position["top5"])
+            )
+    return {pos: round(sum(values) / len(values), 2) if values else 0 for pos, values in scores.items()}
+
+
+def build_run_rows(
+    issue_nos: list[str],
+    top5_maps: list[dict[int, list[int]]],
+    position: int,
+    actuals: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    actuals = actuals or fetch_actuals(issue_nos)
+    cumulative_hits = 0
+    rows = []
+    for index, issue in enumerate(issue_nos):
+        top5 = top5_maps[index][position]
+        actual = actuals.get(issue)
+        actual_value = actual.get(f"ball_{position}") if actual else None
+        hit = bool(actual_value in top5) if actual_value is not None else False
+        cumulative_hits += int(hit)
+        rows.append(
+            {
+                "step": index + 1,
+                "issue_no": issue,
+                "position": position,
+                "top5": top5,
+                "actual_value": actual_value,
+                "hit": hit,
+                "status": "hit" if hit else ("miss" if actual else "pending"),
+                "cumulative_hits": cumulative_hits,
+            }
+        )
+    return rows
+
+
+def backtest_positions(
+    issue_no: str,
+    analyses: list[dict[str, Any]],
+    months_back: int,
+    chase_count: int,
+) -> list[dict[str, Any]]:
+    target_seq = int(issue_no[8:])
+    target_month = issue_no[:6]
+    months = previous_months(target_month, months_back)
+    start_month = months[0]
+    end_month = target_month
+    seq_end = target_seq + chase_count - 1
+    top5_by_step = [position_top5_map(analysis) for analysis in analyses]
+    avg_scores = position_avg_scores(analyses)
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT issue_no, {",".join(BALLS)}
+                FROM lottery_record
+                WHERE issue_no >= %s
+                  AND issue_no < %s
+                  AND CAST(SUBSTRING(issue_no, 9) AS UNSIGNED) BETWEEN %s AND %s
+                ORDER BY issue_no
+                """,
+                (start_month, end_month, target_seq, seq_end),
+            )
+            rows = cur.fetchall()
+
+    by_date: dict[str, dict[int, dict[str, Any]]] = {}
+    for row in rows:
+        seq_num = int(row["issue_no"][8:])
+        offset = seq_num - target_seq
+        if 0 <= offset < chase_count:
+            by_date.setdefault(row["issue_no"][:8], {})[offset] = row
+
+    valid_windows = [items for items in by_date.values() if all(offset in items for offset in range(chase_count))]
+    ranking = []
+    for position in range(1, 11):
+        wins = 0
+        total_hits = 0
+        first_hit_steps = []
+        for window in valid_windows:
+            window_hits = []
+            for offset in range(chase_count):
+                actual_value = window[offset][f"ball_{position}"]
+                window_hits.append(actual_value in top5_by_step[offset][position])
+            hit_count = sum(window_hits)
+            if hit_count:
+                wins += 1
+                total_hits += hit_count
+                first_hit_steps.append(window_hits.index(True) + 1)
+
+        total_windows = len(valid_windows)
+        ranking.append(
+            {
+                "position": position,
+                "windows": total_windows,
+                "wins": wins,
+                "win_rate": round(wins / total_windows * 100, 2) if total_windows else 0,
+                "total_hits": total_hits,
+                "avg_hits": round(total_hits / total_windows, 3) if total_windows else 0,
+                "avg_first_hit_step": round(sum(first_hit_steps) / len(first_hit_steps), 2) if first_hit_steps else None,
+                "avg_score": avg_scores[position],
+            }
+        )
+
+    ranking.sort(
+        key=lambda item: (
+            -item["win_rate"],
+            -item["avg_hits"],
+            item["avg_first_hit_step"] if item["avg_first_hit_step"] is not None else 999,
+            -item["avg_score"],
+            item["position"],
+        )
+    )
+    return ranking
+
+
+def backtest_positions_from_windows(
+    issue_no: str,
+    analyses: list[dict[str, Any]],
+    chase_windows: dict[str, dict[int, dict[str, Any]]],
+    chase_count: int,
+) -> list[dict[str, Any]]:
+    target_seq = int(issue_no[8:])
+    top5_by_step = [position_top5_map(analysis) for analysis in analyses]
+    avg_scores = position_avg_scores(analyses)
+
+    valid_windows = [items for items in chase_windows.values() if all(offset in items for offset in range(chase_count))]
+    ranking = []
+    for position in range(1, 11):
+        wins = 0
+        total_hits = 0
+        first_hit_steps = []
+        for window in valid_windows:
+            window_hits = []
+            for offset in range(chase_count):
+                actual_value = window[offset][f"ball_{position}"]
+                window_hits.append(actual_value in top5_by_step[offset][position])
+            hit_count = sum(window_hits)
+            if hit_count:
+                wins += 1
+                total_hits += hit_count
+                first_hit_steps.append(window_hits.index(True) + 1)
+
+        total_windows = len(valid_windows)
+        ranking.append(
+            {
+                "position": position,
+                "windows": total_windows,
+                "wins": wins,
+                "win_rate": round(wins / total_windows * 100, 2) if total_windows else 0,
+                "total_hits": total_hits,
+                "avg_hits": round(total_hits / total_windows, 3) if total_windows else 0,
+                "avg_first_hit_step": round(sum(first_hit_steps) / len(first_hit_steps), 2) if first_hit_steps else None,
+                "avg_score": avg_scores[position],
+            }
+        )
+
+    ranking.sort(
+        key=lambda item: (
+            -item["win_rate"],
+            -item["avg_hits"],
+            item["avg_first_hit_step"] if item["avg_first_hit_step"] is not None else 999,
+            -item["avg_score"],
+            item["position"],
+        )
+    )
+    return ranking
+
+
+def top5_maps_from_counts(
+    same_day_counts: dict[int, dict[int, int]],
+    same_seq_counts: dict[int, dict[int, int]],
+    recent_30d_counts: dict[int, dict[int, int]],
+    overall_counts: dict[int, dict[int, int]],
+) -> tuple[dict[int, list[int]], dict[int, float]]:
+    components = {
+        "same_day": component_scores(same_day_counts),
+        "same_seq": component_scores(same_seq_counts),
+        "recent_30d": component_scores(recent_30d_counts),
+        "overall": component_scores(overall_counts),
+    }
+    top5_maps: dict[int, list[int]] = {}
+    avg_scores: dict[int, float] = {}
+    for position in range(1, 11):
+        ranked = []
+        for value in range(1, 11):
+            score = sum(
+                components[key][position][value] * POSITION_WEIGHTS[key]
+                for key in POSITION_WEIGHTS
+            )
+            ranked.append({"value": value, "score": round(score, 2)})
+        ranked.sort(key=lambda item: (-item["score"], item["value"]))
+        top5_maps[position] = [item["value"] for item in ranked[:5]]
+        avg_scores[position] = round(
+            sum(item["score"] for item in ranked[:5]) / 5,
+            2,
+        )
+    return top5_maps, avg_scores
+
+
+def rolling_backtest_positions(
+    issue_no: str,
+    lookback_mode: str,
+    analyses: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    chase_count: int,
+    daily_counts: dict[date, dict[int, dict[int, int]]] | None = None,
+    daily_seq_counts: dict[str, dict[date, dict[int, dict[int, int]]]] | None = None,
+) -> list[dict[str, Any]]:
+    target_date = date(int(issue_no[:4]), int(issue_no[4:6]), int(issue_no[6:8]))
+    target_seq = int(issue_no[8:])
+    seq_values = [format_sequence(target_seq + offset) for offset in range(chase_count)]
+    candidate_start, candidate_end = strategy_lookback_range(target_date, lookback_mode)
+
+    rows_by_issue = {}
+    use_precomputed_counts = daily_counts is not None and daily_seq_counts is not None
+    daily_counts = daily_counts or {}
+    daily_seq_counts = daily_seq_counts or {seq: {} for seq in seq_values}
+    row_meta = []
+    for row in rows:
+        issue = row["issue_no"]
+        row_date = date(int(issue[:4]), int(issue[4:6]), int(issue[6:8]))
+        rows_by_issue[issue] = row
+
+        if not use_precomputed_counts:
+            row_meta.append((row, row_date, issue[8:]))
+
+    if not use_precomputed_counts:
+        daily_seq_counts = {seq: {} for seq in seq_values}
+        for row, row_date, row_seq in row_meta:
+            day_counts = daily_counts.setdefault(row_date, empty_counts())
+            add_row_counts(day_counts, row)
+            if row_seq in daily_seq_counts:
+                seq_day_counts = daily_seq_counts[row_seq].setdefault(row_date, empty_counts())
+                add_row_counts(seq_day_counts, row)
+
+    valid_windows = []
+    candidate_date = candidate_start
+    while candidate_date <= candidate_end:
+        date_prefix = candidate_date.strftime("%Y%m%d")
+        window_rows = {
+            offset: rows_by_issue.get(f"{date_prefix}{seq}")
+            for offset, seq in enumerate(seq_values)
+        }
+        if all(window_rows.values()):
+            historical_start, historical_end = strategy_lookback_range(candidate_date, lookback_mode)
+            recent_start = candidate_date - timedelta(days=31)
+            recent_end = candidate_date - timedelta(days=1)
+            overall_counts = date_range_counts(
+                daily_counts,
+                historical_start,
+                historical_end,
+            )
+            same_day_counts = date_range_counts(
+                daily_counts,
+                historical_start,
+                historical_end,
+                candidate_date.day,
+            )
+            recent_30d_counts = date_range_counts(
+                daily_counts,
+                recent_start,
+                recent_end,
+            )
+            same_seq_counts_map = {
+                seq: date_range_counts(
+                    daily_seq_counts[seq],
+                    historical_start,
+                    historical_end,
+                )
+                for seq in seq_values
+            }
+
+            top5_by_step = {
+                offset: top5_maps_from_counts(
+                    same_day_counts,
+                    same_seq_counts_map[seq],
+                    recent_30d_counts,
+                    overall_counts,
+                )[0]
+                for offset, seq in enumerate(seq_values)
+            }
+            valid_windows.append((window_rows, top5_by_step))
+        candidate_date += timedelta(days=1)
+
+    avg_scores = position_avg_scores(analyses)
+    ranking = []
+    for position in range(1, 11):
+        wins = 0
+        total_hits = 0
+        first_hit_steps = []
+        for window_rows, top5_by_step in valid_windows:
+            window_hits = [
+                window_rows[offset][f"ball_{position}"] in top5_by_step[offset][position]
+                for offset in range(chase_count)
+            ]
+            hit_count = sum(window_hits)
+            if hit_count:
+                wins += 1
+                total_hits += hit_count
+                first_hit_steps.append(window_hits.index(True) + 1)
+
+        total_windows = len(valid_windows)
+        ranking.append(
+            {
+                "position": position,
+                "windows": total_windows,
+                "wins": wins,
+                "win_rate": round(wins / total_windows * 100, 2) if total_windows else 0,
+                "total_hits": total_hits,
+                "avg_hits": round(total_hits / total_windows, 3) if total_windows else 0,
+                "avg_first_hit_step": (
+                    round(sum(first_hit_steps) / len(first_hit_steps), 2)
+                    if first_hit_steps
+                    else None
+                ),
+                "avg_score": avg_scores[position],
+            }
+        )
+
+    ranking.sort(
+        key=lambda item: (
+            -item["win_rate"],
+            -item["avg_hits"],
+            item["avg_first_hit_step"] if item["avg_first_hit_step"] is not None else 999,
+            -item["avg_score"],
+            item["position"],
+        )
+    )
+    return ranking
+
+
+def build_strategy(
+    issue_no: str,
+    lookback_mode: str = "recent_1m",
+    chase_count: int = 6,
+    manual_position: int | None = None,
+) -> dict[str, Any]:
+    chase_count = min(max(int(chase_count), 1), 12)
+    manual_position = int(manual_position) if manual_position else None
+    if manual_position is not None and not (1 <= manual_position <= 10):
+        raise InputError("manual position must be between 1 and 10")
+
+    context = load_strategy_context(issue_no, lookback_mode, chase_count)
+    issue_nos = consecutive_issue_nos(context["issue_no"], chase_count)
+    seq_values = [item[8:] for item in issue_nos]
+    analyses = [
+        assemble_position_analysis(
+            context,
+            context["same_seq_counts_map"].get(seq, empty_counts()),
+            context["issue_rows"].get(issue),
+        )
+        for issue, seq in zip(issue_nos, seq_values)
+    ]
+    ranking = rolling_backtest_positions(
+        context["issue_no"],
+        context["lookback_mode"],
+        analyses,
+        context["backtest_rows"],
+        chase_count,
+        context["daily_counts"],
+        context["daily_seq_counts"],
+    )
+    recommended_position = ranking[0]["position"] if ranking else 1
+    manual_position = manual_position or recommended_position
+    top5_maps = [position_top5_map(analysis) for analysis in analyses]
+    auto_run = build_run_rows(issue_nos, top5_maps, recommended_position, context["issue_rows"])
+    manual_run = build_run_rows(issue_nos, top5_maps, manual_position, context["issue_rows"])
+
+    return {
+        "base_issue_no": context["issue_no"],
+        "months": context["months"],
+        "lookback_mode": context["lookback_mode"],
+        "lookback_label": context["lookback_label"],
+        "lookback_range": context["lookback_range"],
+        "chase_count": chase_count,
+        "issue_nos": issue_nos,
+        "recommended_position": recommended_position,
+        "manual_position": manual_position,
+        "ranking": ranking,
+        "auto_run": auto_run,
+        "manual_run": manual_run,
+    }
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":
+            self.path = "/index.html"
+        return super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if path == "/api/analyze":
+                data = build_position_analysis(payload.get("issue_no", ""), payload.get("months_back", 3))
+                self.send_json(200, data)
+                return
+            if path == "/api/strategy":
+                lookback_mode = payload.get("lookback_mode")
+                if not lookback_mode and "months_back" in payload:
+                    legacy_modes = {1: "recent_1m", 2: "recent_2m", 3: "previous_month"}
+                    lookback_mode = legacy_modes.get(int(payload.get("months_back", 1)), "recent_1m")
+                lookback_mode = lookback_mode or "recent_1m"
+                data = build_strategy(
+                    payload.get("issue_no", ""),
+                    lookback_mode,
+                    payload.get("chase_count", 6),
+                    payload.get("manual_position"),
+                )
+                self.send_json(200, data)
+                return
+            self.send_error(404)
+        except InputError as exc:
+            self.send_json(400, {"detail": str(exc)})
+        except pymysql.MySQLError as exc:
+            self.send_json(502, {"detail": f"database error: {exc}"})
+        except Exception as exc:
+            self.send_json(500, {"detail": f"server error: {exc}"})
+
+    def send_json(self, status: int, data: dict[str, Any]) -> None:
+        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "8765"))
+    host = os.getenv("HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"网页已启动：http://{host}:{port}")
+    server.serve_forever()

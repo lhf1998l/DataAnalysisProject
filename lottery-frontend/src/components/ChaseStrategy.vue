@@ -27,6 +27,23 @@
             <el-option v-for="n in 10" :key="n" :label="`第 ${n} 名`" :value="String(n)" />
           </el-select>
         </div>
+        <div class="control-field">
+          <span class="control-label">每期追号数</span>
+          <el-select v-model="topK" class="count-select">
+            <el-option
+              v-for="n in [4, 5, 6, 7, 8]"
+              :key="n"
+              :label="`Top ${n}（覆盖 ${n}0%）`"
+              :value="String(n)"
+            />
+          </el-select>
+        </div>
+        <div class="control-field">
+          <span class="control-label">追号名次数</span>
+          <el-select v-model="positionCount" class="count-select">
+            <el-option v-for="n in 3" :key="n" :label="`同时追 ${n} 个`" :value="String(n)" />
+          </el-select>
+        </div>
         <el-button type="primary" :loading="busy" @click="analyzeStrategy">{{ busy ? '分析中...' : '分析追号' }}</el-button>
       </div>
     </el-card>
@@ -57,6 +74,31 @@
                   <em>第{{ m.rank }}名</em>
                   <small>{{ m.winRate }}%</small>
                 </div>
+              </div>
+            </div>
+            <div v-if="combined" class="combined-block">
+              <div class="cross-title">
+                组合回测：追第 {{ chasePositionsText }} 名，每期 Top{{ topKNum }}（任一名次命中即算中）
+              </div>
+              <div class="cross-modes">
+                <div class="cross-mode">
+                  <span>6期胜率</span>
+                  <em>{{ combined.win_rate }}%</em>
+                  <small>{{ combined.wins }}/{{ combined.windows }} 组</small>
+                </div>
+                <div class="cross-mode">
+                  <span>平均命中</span>
+                  <em>{{ combined.avg_hits }}</em>
+                  <small>期/窗口</small>
+                </div>
+                <div class="cross-mode">
+                  <span>平均首中</span>
+                  <em>{{ combined.avg_first_hit_step || '-' }}</em>
+                  <small>第几期</small>
+                </div>
+              </div>
+              <div class="combined-note">
+                每期投入 {{ combined.bets_per_period }} 注（{{ combined.positions.length }} 名次 × Top{{ combined.top_k }}），6 期合计 {{ combined.total_bets }} 注
               </div>
             </div>
           </div>
@@ -105,20 +147,27 @@
             <el-table-column label="期号" width="130" align="center">
               <template #default="{ row }">{{ row.issue_no }}</template>
             </el-table-column>
-            <el-table-column label="Top5" min-width="170">
+            <el-table-column :label="`追号 Top${topKNum}`" min-width="190">
               <template #default="{ row }">
-                <div class="mini-balls">
-                  <span
-                    v-for="value in row.top5"
-                    :key="value"
-                    class="mini-ball"
-                    :class="{ 'hit-ball': value === row.actual_value }"
-                  >{{ value }}</span>
+                <div class="pick-groups">
+                  <div v-for="p in row.picks || [{ position: row.position, top: row.top5, actual_value: row.actual_value }]" :key="p.position" class="pick-group">
+                    <span v-if="(row.picks || []).length > 1" class="pick-pos">第{{ p.position }}名</span>
+                    <div class="mini-balls">
+                      <span
+                        v-for="value in p.top"
+                        :key="value"
+                        class="mini-ball"
+                        :class="{ 'hit-ball': value === p.actual_value }"
+                      >{{ value }}</span>
+                    </div>
+                  </div>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="开奖号" width="76" align="center">
-              <template #default="{ row }">{{ row.actual_value || '-' }}</template>
+            <el-table-column label="开奖号" width="96" align="center">
+              <template #default="{ row }">
+                {{ (row.picks || []).map((p) => p.actual_value ?? '-').join(' / ') || (row.actual_value ?? '-') }}
+              </template>
             </el-table-column>
             <el-table-column label="结果" width="76" align="center">
               <template #default="{ row }">
@@ -146,20 +195,27 @@
             <el-table-column label="期号" width="130" align="center">
               <template #default="{ row }">{{ row.issue_no }}</template>
             </el-table-column>
-            <el-table-column label="Top5" min-width="170">
+            <el-table-column :label="`追号 Top${topKNum}`" min-width="190">
               <template #default="{ row }">
-                <div class="mini-balls">
-                  <span
-                    v-for="value in row.top5"
-                    :key="value"
-                    class="mini-ball"
-                    :class="{ 'hit-ball': value === row.actual_value }"
-                  >{{ value }}</span>
+                <div class="pick-groups">
+                  <div v-for="p in row.picks || [{ position: row.position, top: row.top5, actual_value: row.actual_value }]" :key="p.position" class="pick-group">
+                    <span v-if="(row.picks || []).length > 1" class="pick-pos">第{{ p.position }}名</span>
+                    <div class="mini-balls">
+                      <span
+                        v-for="value in p.top"
+                        :key="value"
+                        class="mini-ball"
+                        :class="{ 'hit-ball': value === p.actual_value }"
+                      >{{ value }}</span>
+                    </div>
+                  </div>
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="开奖号" width="76" align="center">
-              <template #default="{ row }">{{ row.actual_value || '-' }}</template>
+            <el-table-column label="开奖号" width="96" align="center">
+              <template #default="{ row }">
+                {{ (row.picks || []).map((p) => p.actual_value ?? '-').join(' / ') || (row.actual_value ?? '-') }}
+              </template>
             </el-table-column>
             <el-table-column label="结果" width="76" align="center">
               <template #default="{ row }">
@@ -185,6 +241,8 @@ const STRATEGY_URL = '/analyzer/api/strategy'
 const issueNo = ref('20260908652')
 const lookbackMode = ref('recent_1m')
 const manualPosition = ref('')
+const topK = ref('5')
+const positionCount = ref('1')
 const busy = ref(false)
 const elapsed = ref(0)
 const summary = ref('输入起始期号后点击分析，系统会模拟连续 6 个期号。')
@@ -192,6 +250,8 @@ const recommendedPosition = ref(null)
 const bestRow = ref(null)
 const rankingRows = ref([])
 const crossValidation = ref(null)
+const chasePositions = ref([])
+const combined = ref(null)
 const autoRun = ref([])
 const manualRun = ref([])
 const autoRunNote = ref('')
@@ -202,6 +262,12 @@ let timer = null
 let startedAt = 0
 
 const MODE_LABELS = { recent_1m: '近一个月', recent_2m: '近两个月', previous_month: '上个月' }
+
+const topKNum = computed(() => Number(topK.value) || 5)
+
+const chasePositionsText = computed(() =>
+  chasePositions.value.length ? chasePositions.value.join('、') : '-'
+)
 
 const pick = computed(() => {
   if (recommendedPosition.value === null || !bestRow.value) return null
@@ -253,6 +319,8 @@ function resetResults() {
   bestRow.value = null
   rankingRows.value = []
   crossValidation.value = null
+  chasePositions.value = []
+  combined.value = null
   autoRun.value = []
   manualRun.value = []
   autoRunNote.value = ''
@@ -297,6 +365,8 @@ async function analyzeStrategy() {
         lookback_mode: lookbackMode.value,
         chase_count: 6,
         manual_position: manual,
+        top_k: topKNum.value,
+        position_count: Number(positionCount.value) || 1,
       },
       { signal: activeController.signal }
     )
@@ -315,9 +385,11 @@ async function analyzeStrategy() {
     )
     bestRow.value = recommendedRow || (data.ranking && data.ranking.length ? data.ranking[0] : null)
     crossValidation.value = data.cross_validation || null
+    chasePositions.value = data.chase_positions || [data.recommended_position]
+    combined.value = data.combined || null
     autoRun.value = data.auto_run || []
     manualRun.value = data.manual_run || []
-    autoRunNote.value = `自动推荐固定追第 ${data.recommended_position} 名`
+    autoRunNote.value = `自动追第 ${(data.chase_positions || [data.recommended_position]).join('、')} 名，每期 Top${data.top_k || 5} 个号`
     manualRunNote.value = `手动模拟固定追第 ${data.manual_position} 名`
   } catch (error) {
     if (!axios.isCancel(error)) {
@@ -373,6 +445,10 @@ onBeforeUnmount(() => {
 
 .position-select {
   width: 140px;
+}
+
+.count-select {
+  width: 150px;
 }
 
 .status-line {
@@ -499,6 +575,41 @@ onBeforeUnmount(() => {
 
 .cross-mode small {
   color: #98a2b3;
+}
+
+.combined-block {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f2f7fd;
+  border: 1px dashed #bcd3f0;
+}
+
+.combined-block .cross-title {
+  color: #3c5c8f;
+}
+
+.combined-note {
+  margin-top: 8px;
+  color: #98a2b3;
+  font-size: 12px;
+}
+
+.pick-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pick-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pick-pos {
+  flex-shrink: 0;
+  color: #98a2b3;
+  font-size: 11.5px;
 }
 
 .ranking-row.best {

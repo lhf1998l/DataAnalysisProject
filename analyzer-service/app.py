@@ -568,8 +568,10 @@ def assemble_position_analysis(
     base: dict[str, Any],
     same_seq_counts: dict[int, dict[int, int]],
     actual: dict[str, Any] | None = None,
+    top_k: int = 5,
 ) -> dict[str, Any]:
     actual_row = base["actual"] if actual is None else actual
+    top_k = min(max(int(top_k), 1), 10)
     components = {
         "same_day": component_scores(base["same_day_counts"]),
         "same_seq": component_scores(same_seq_counts),
@@ -598,7 +600,7 @@ def assemble_position_analysis(
                 }
             )
         ranked.sort(key=lambda item: (-item["score"], item["value"]))
-        positions.append({"position": pos, "top5": ranked[:5]})
+        positions.append({"position": pos, "top5": ranked[:5], "top_k": ranked[:top_k]})
 
     return {
         "issue_no": base["issue_no"],
@@ -651,7 +653,7 @@ def fetch_actuals(issue_nos: list[str]) -> dict[str, dict[str, Any]]:
 
 def position_top5_map(analysis: dict[str, Any]) -> dict[int, list[int]]:
     return {
-        pos["position"]: [item["value"] for item in pos["top5"]]
+        pos["position"]: [item["value"] for item in (pos.get("top_k") or pos["top5"])]
         for pos in analysis["positions"]
     }
 
@@ -669,27 +671,42 @@ def position_avg_scores(analyses: list[dict[str, Any]]) -> dict[int, float]:
 def build_run_rows(
     issue_nos: list[str],
     top5_maps: list[dict[int, list[int]]],
-    position: int,
+    position: int | list[int],
     actuals: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    positions = [position] if isinstance(position, int) else list(position)
     actuals = actuals or fetch_actuals(issue_nos)
     cumulative_hits = 0
     rows = []
     for index, issue in enumerate(issue_nos):
-        top5 = top5_maps[index][position]
         actual = actuals.get(issue)
-        actual_value = actual.get(f"ball_{position}") if actual else None
-        hit = bool(actual_value in top5) if actual_value is not None else False
-        cumulative_hits += int(hit)
+        picks = []
+        hit_any = False
+        for pos in positions:
+            values = top5_maps[index][pos]
+            actual_value = actual.get(f"ball_{pos}") if actual else None
+            hit = bool(actual_value is not None and actual_value in values)
+            hit_any = hit_any or hit
+            picks.append(
+                {
+                    "position": pos,
+                    "top": values,
+                    "actual_value": actual_value,
+                    "hit": hit,
+                }
+            )
+        cumulative_hits += int(hit_any)
         rows.append(
             {
                 "step": index + 1,
                 "issue_no": issue,
-                "position": position,
-                "top5": top5,
-                "actual_value": actual_value,
-                "hit": hit,
-                "status": "hit" if hit else ("miss" if actual else "pending"),
+                "position": positions[0],
+                "positions": positions,
+                "top5": picks[0]["top"],
+                "picks": picks,
+                "actual_value": picks[0]["actual_value"],
+                "hit": hit_any,
+                "status": "hit" if hit_any else ("miss" if actual else "pending"),
                 "cumulative_hits": cumulative_hits,
             }
         )
@@ -834,6 +851,7 @@ def top5_maps_from_counts(
     same_seq_counts: dict[int, dict[int, int]],
     recent_30d_counts: dict[int, dict[int, int]],
     overall_counts: dict[int, dict[int, int]],
+    top_k: int = 5,
 ) -> tuple[dict[int, list[int]], dict[int, float]]:
     components = {
         "same_day": component_scores(same_day_counts),
@@ -852,23 +870,24 @@ def top5_maps_from_counts(
             )
             ranked.append({"value": value, "score": round(score, 2)})
         ranked.sort(key=lambda item: (-item["score"], item["value"]))
-        top5_maps[position] = [item["value"] for item in ranked[:5]]
+        top_k = min(max(int(top_k), 1), 10)
+        top5_maps[position] = [item["value"] for item in ranked[:top_k]]
         avg_scores[position] = round(
-            sum(item["score"] for item in ranked[:5]) / 5,
+            sum(item["score"] for item in ranked[:top_k]) / top_k,
             2,
         )
     return top5_maps, avg_scores
 
 
-def rolling_backtest_positions(
+def collect_backtest_windows(
     issue_no: str,
     lookback_mode: str,
-    analyses: list[dict[str, Any]],
     rows: list[dict[str, Any]],
     chase_count: int,
     daily_counts: dict[date, dict[int, dict[int, int]]] | None = None,
     daily_seq_counts: dict[str, dict[date, dict[int, dict[int, int]]]] | None = None,
-) -> list[dict[str, Any]]:
+    top_k: int = 5,
+) -> list[tuple[dict[int, dict[str, Any]], dict[int, dict[int, list[int]]]]]:
     target_date = date(int(issue_no[:4]), int(issue_no[4:6]), int(issue_no[6:8]))
     target_seq = int(issue_no[8:])
     seq_values = [format_sequence(target_seq + offset) for offset in range(chase_count)]
@@ -939,11 +958,28 @@ def rolling_backtest_positions(
                     same_seq_counts_map[seq],
                     recent_30d_counts,
                     overall_counts,
+                    top_k,
                 )[0]
                 for offset, seq in enumerate(seq_values)
             }
             valid_windows.append((window_rows, top5_by_step))
         candidate_date += timedelta(days=1)
+    return valid_windows
+
+
+def rolling_backtest_positions(
+    issue_no: str,
+    lookback_mode: str,
+    analyses: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    chase_count: int,
+    daily_counts: dict[date, dict[int, dict[int, int]]] | None = None,
+    daily_seq_counts: dict[str, dict[date, dict[int, dict[int, int]]]] | None = None,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    valid_windows = collect_backtest_windows(
+        issue_no, lookback_mode, rows, chase_count, daily_counts, daily_seq_counts, top_k
+    )
 
     avg_scores = position_avg_scores(analyses)
     ranking = []
@@ -1054,12 +1090,20 @@ def cross_validate_position(
         key=lambda p: (rank_sum(p), -total_avg_hits(p), rank_of(p, lookback_mode), p)
     )
     chosen = pool[0]
+    # 名次数不足时按同一排序键从全部名次中补足（交叉验证名次优先）
+    full_order = sorted(
+        positions,
+        key=lambda p: (rank_sum(p), -total_avg_hits(p), rank_of(p, lookback_mode), p),
+    )
+    chase_order = pool + [p for p in full_order if p not in pool]
 
     detail = {
         "rule": rule,
         "top_k": CROSS_VALIDATION_TOP_K,
         "strict_passed": strict_passed,
         "chosen_mode_rank": rank_of(chosen, lookback_mode),
+        "pool": pool,
+        "chase_order": chase_order,
         "modes": {
             mode: {
                 "label": mode_labels[mode],
@@ -1091,7 +1135,54 @@ def cross_validate_position(
             },
         },
     }
-    return chosen, detail
+    return chosen, chase_order, detail
+
+
+def combined_backtest_stats(
+    issue_no: str,
+    lookback_mode: str,
+    rows: list[dict[str, Any]],
+    chase_count: int,
+    daily_counts: dict[date, dict[int, dict[int, int]]],
+    daily_seq_counts: dict[str, dict[date, dict[int, dict[int, int]]]],
+    positions: list[int],
+    top_k: int,
+) -> dict[str, Any]:
+    """多名次组合追号的回测统计：任一名次命中即算该期命中。"""
+    valid_windows = collect_backtest_windows(
+        issue_no, lookback_mode, rows, chase_count, daily_counts, daily_seq_counts, top_k
+    )
+    wins = 0
+    total_hits = 0
+    first_hit_steps = []
+    for window_rows, top5_by_step in valid_windows:
+        window_hits = [
+            any(
+                window_rows[offset][f"ball_{position}"] in top5_by_step[offset][position]
+                for position in positions
+            )
+            for offset in range(chase_count)
+        ]
+        hit_count = sum(window_hits)
+        if hit_count:
+            wins += 1
+            total_hits += hit_count
+            first_hit_steps.append(window_hits.index(True) + 1)
+
+    total_windows = len(valid_windows)
+    return {
+        "positions": positions,
+        "top_k": top_k,
+        "windows": total_windows,
+        "wins": wins,
+        "win_rate": round(wins / total_windows * 100, 2) if total_windows else 0,
+        "avg_hits": round(total_hits / total_windows, 3) if total_windows else 0,
+        "avg_first_hit_step": (
+            round(sum(first_hit_steps) / len(first_hit_steps), 2) if first_hit_steps else None
+        ),
+        "bets_per_period": len(positions) * top_k,
+        "total_bets": len(positions) * top_k * chase_count,
+    }
 
 
 def build_strategy(
@@ -1099,11 +1190,15 @@ def build_strategy(
     lookback_mode: str = "recent_1m",
     chase_count: int = 6,
     manual_position: int | None = None,
+    top_k: int = 5,
+    position_count: int = 1,
 ) -> dict[str, Any]:
     chase_count = min(max(int(chase_count), 1), 12)
     manual_position = int(manual_position) if manual_position else None
     if manual_position is not None and not (1 <= manual_position <= 10):
         raise InputError("manual position must be between 1 and 10")
+    top_k = min(max(int(top_k), 1), 10)
+    position_count = min(max(int(position_count), 1), 3)
 
     context = load_strategy_context(issue_no, lookback_mode, chase_count)
     issue_nos = consecutive_issue_nos(context["issue_no"], chase_count)
@@ -1113,6 +1208,7 @@ def build_strategy(
             context,
             context["same_seq_counts_map"].get(seq, empty_counts()),
             context["issue_rows"].get(issue),
+            top_k,
         )
         for issue, seq in zip(issue_nos, seq_values)
     ]
@@ -1125,17 +1221,29 @@ def build_strategy(
             chase_count,
             context["daily_counts"],
             context["daily_seq_counts"],
+            top_k,
         )
         for mode in CROSS_VALIDATION_MODES
     }
     ranking = cross_rankings[context["lookback_mode"]]
-    recommended_position, cross_validation = cross_validate_position(
+    recommended_position, pool, cross_validation = cross_validate_position(
         cross_rankings, context["lookback_mode"]
     )
+    chase_positions = pool[:position_count]
     manual_position = manual_position or recommended_position
     top5_maps = [position_top5_map(analysis) for analysis in analyses]
-    auto_run = build_run_rows(issue_nos, top5_maps, recommended_position, context["issue_rows"])
-    manual_run = build_run_rows(issue_nos, top5_maps, manual_position, context["issue_rows"])
+    auto_run = build_run_rows(issue_nos, top5_maps, chase_positions, context["issue_rows"])
+    manual_run = build_run_rows(issue_nos, top5_maps, [manual_position], context["issue_rows"])
+    combined = combined_backtest_stats(
+        context["issue_no"],
+        context["lookback_mode"],
+        context["backtest_rows"],
+        chase_count,
+        context["daily_counts"],
+        context["daily_seq_counts"],
+        chase_positions,
+        top_k,
+    )
 
     return {
         "base_issue_no": context["issue_no"],
@@ -1145,10 +1253,14 @@ def build_strategy(
         "lookback_range": context["lookback_range"],
         "chase_count": chase_count,
         "issue_nos": issue_nos,
+        "top_k": top_k,
+        "position_count": position_count,
+        "chase_positions": chase_positions,
         "recommended_position": recommended_position,
         "manual_position": manual_position,
         "ranking": ranking,
         "cross_validation": cross_validation,
+        "combined": combined,
         "auto_run": auto_run,
         "manual_run": manual_run,
     }
@@ -1181,6 +1293,8 @@ class Handler(SimpleHTTPRequestHandler):
                     lookback_mode,
                     payload.get("chase_count", 6),
                     payload.get("manual_position"),
+                    payload.get("top_k", 5),
+                    payload.get("position_count", 1),
                 )
                 self.send_json(200, data)
                 return

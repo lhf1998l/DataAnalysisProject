@@ -49,23 +49,40 @@
               <div class="pick-stat"><span>平均命中</span><strong>{{ pick.avgHits }}</strong></div>
               <div class="pick-stat"><span>平均首中</span><strong>{{ pick.avgFirstHitStep }}</strong></div>
             </div>
+            <div v-if="crossModes.length" class="cross-block">
+              <div class="cross-title">交叉验证：{{ crossRule }}</div>
+              <div class="cross-modes">
+                <div v-for="m in crossModes" :key="m.mode" class="cross-mode">
+                  <span>{{ m.label }}</span>
+                  <em>第{{ m.rank }}名</em>
+                  <small>{{ m.winRate }}%</small>
+                </div>
+              </div>
+            </div>
           </div>
         </el-card>
       </el-col>
       <el-col :xs="24" :md="12">
         <el-card shadow="hover" class="pick-card">
-          <template #header><span>名次回测排行</span></template>
+          <template #header><span>名次回测排行（当前回看范围）</span></template>
           <div class="ranking-list">
             <div
-              v-for="(row, index) in rankingRows"
+              v-for="row in rankingRows"
               :key="row.position"
               class="ranking-row"
-              :class="{ best: index === 0 }"
+              :class="{ best: row.position === recommendedPosition }"
             >
-              <span>{{ index + 1 }}</span>
+              <span>{{ rankingRows.indexOf(row) + 1 }}</span>
               <strong>第 {{ row.position }} 名</strong>
               <em>{{ row.winRate }}%</em>
               <small>{{ row.wins }}/{{ row.windows }} 组</small>
+              <el-tag
+                v-if="crossValidatedPositions.includes(row.position)"
+                size="small"
+                type="success"
+                effect="plain"
+                class="cross-tag"
+              >三区间前列</el-tag>
             </div>
           </div>
         </el-card>
@@ -174,6 +191,7 @@ const summary = ref('输入起始期号后点击分析，系统会模拟连续 6
 const recommendedPosition = ref(null)
 const bestRow = ref(null)
 const rankingRows = ref([])
+const crossValidation = ref(null)
 const autoRun = ref([])
 const manualRun = ref([])
 const autoRunNote = ref('')
@@ -182,6 +200,8 @@ const manualRunNote = ref('')
 let activeController = null
 let timer = null
 let startedAt = 0
+
+const MODE_LABELS = { recent_1m: '近一个月', recent_2m: '近两个月', previous_month: '上个月' }
 
 const pick = computed(() => {
   if (recommendedPosition.value === null || !bestRow.value) return null
@@ -192,6 +212,33 @@ const pick = computed(() => {
     avgHits: bestRow.value.avg_hits,
     avgFirstHitStep: bestRow.value.avg_first_hit_step || '-',
   }
+})
+
+const crossRule = computed(() => (crossValidation.value ? crossValidation.value.rule : ''))
+
+const crossModes = computed(() => {
+  const cv = crossValidation.value
+  if (!cv || !cv.selected || !cv.selected.ranks) return []
+  return Object.keys(cv.selected.ranks).map((mode) => ({
+    mode,
+    label: MODE_LABELS[mode] || mode,
+    rank: cv.selected.ranks[mode],
+    winRate: cv.selected.win_rates ? cv.selected.win_rates[mode] : '-',
+    avgHits: cv.selected.avg_hits ? cv.selected.avg_hits[mode] : '-',
+  }))
+})
+
+const crossValidatedPositions = computed(() => {
+  const cv = crossValidation.value
+  if (!cv || !cv.modes) return []
+  const modes = Object.values(cv.modes)
+  const topK = cv.top_k || 3
+  return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].filter((position) =>
+    modes.every((mode) => {
+      const entry = (mode.ranking || []).find((item) => item.position === position)
+      return entry && entry.rank <= topK
+    })
+  )
 })
 
 function stopTimer() {
@@ -205,6 +252,7 @@ function resetResults() {
   recommendedPosition.value = null
   bestRow.value = null
   rankingRows.value = []
+  crossValidation.value = null
   autoRun.value = []
   manualRun.value = []
   autoRunNote.value = ''
@@ -261,8 +309,12 @@ async function analyzeStrategy() {
     summary.value = `${data.base_issue_no}，连续期号：${data.issue_nos.join('、')}，回看范围：${data.lookback_label}（${lookbackRange}），耗时 ${seconds}s`
 
     recommendedPosition.value = data.recommended_position
-    bestRow.value = data.ranking && data.ranking.length ? data.ranking[0] : null
     rankingRows.value = (data.ranking || []).slice(0, 10)
+    const recommendedRow = (data.ranking || []).find(
+      (item) => item.position === data.recommended_position
+    )
+    bestRow.value = recommendedRow || (data.ranking && data.ranking.length ? data.ranking[0] : null)
+    crossValidation.value = data.cross_validation || null
     autoRun.value = data.auto_run || []
     manualRun.value = data.manual_run || []
     autoRunNote.value = `自动推荐固定追第 ${data.recommended_position} 名`
@@ -394,13 +446,59 @@ onBeforeUnmount(() => {
 
 .ranking-row {
   display: grid;
-  grid-template-columns: 32px 1fr 70px 90px;
+  grid-template-columns: 32px 1fr 70px 90px auto;
   align-items: center;
   gap: 8px;
   padding: 9px 12px;
   border-radius: 8px;
   background: #f4f6fa;
   font-size: 13px;
+}
+
+.cross-tag {
+  justify-self: end;
+}
+
+.cross-block {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f7fbf7;
+  border: 1px dashed #bfe3bf;
+}
+
+.cross-title {
+  color: #4c7c4c;
+  font-size: 12.5px;
+  margin-bottom: 8px;
+  line-height: 1.5;
+}
+
+.cross-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cross-mode {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+  color: #98a2b3;
+}
+
+.cross-mode em {
+  font-style: normal;
+  font-weight: 800;
+  color: #3e8e3e;
+  font-size: 14px;
+}
+
+.cross-mode small {
+  color: #98a2b3;
 }
 
 .ranking-row.best {

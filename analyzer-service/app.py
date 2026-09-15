@@ -55,6 +55,10 @@ STRATEGY_LOOKBACK_LABELS = {
     "previous_month": "上个月",
 }
 
+# 推荐名次交叉验证：同时在以下三个回看区间的回测中排名靠前的名次才被推荐
+CROSS_VALIDATION_MODES = ("recent_1m", "recent_2m", "previous_month")
+CROSS_VALIDATION_TOP_K = 3
+
 
 def move_months(value: date, offset: int) -> date:
     month_index = value.year * 12 + value.month - 1 + offset
@@ -338,13 +342,21 @@ def load_strategy_context(
     recent_start_date = target_date - timedelta(days=31)
     recent_end_date = target_date - timedelta(days=1)
     months = months_between(lookback_start_date, lookback_end_date)
+
+    # 交叉验证需要三个回看区间的候选窗口，聚合数据按三区间并集的最早需求加载
     backtest_start_date = lookback_start_date
-    candidate_date = lookback_start_date
-    while candidate_date <= lookback_end_date:
-        historical_start, _ = strategy_lookback_range(candidate_date, lookback_mode)
-        backtest_start_date = min(backtest_start_date, historical_start)
-        backtest_start_date = min(backtest_start_date, candidate_date - timedelta(days=31))
-        candidate_date += timedelta(days=1)
+    candidate_union_start = lookback_start_date
+    candidate_union_end = lookback_end_date
+    for cross_mode in CROSS_VALIDATION_MODES:
+        mode_start, mode_end = strategy_lookback_range(target_date, cross_mode)
+        candidate_union_start = min(candidate_union_start, mode_start)
+        candidate_union_end = max(candidate_union_end, mode_end)
+        candidate_date = mode_start
+        while candidate_date <= mode_end:
+            historical_start, _ = strategy_lookback_range(candidate_date, cross_mode)
+            backtest_start_date = min(backtest_start_date, historical_start)
+            backtest_start_date = min(backtest_start_date, candidate_date - timedelta(days=31))
+            candidate_date += timedelta(days=1)
 
     issue_rows: dict[str, dict[str, Any]] = {}
     chase_windows: dict[str, dict[int, dict[str, Any]]] = {}
@@ -409,8 +421,8 @@ def load_strategy_context(
                 ORDER BY issue_no
                 """,
                 (
-                    lookback_start_date.strftime("%Y%m%d"),
-                    (lookback_end_date + timedelta(days=1)).strftime("%Y%m%d"),
+                    candidate_union_start.strftime("%Y%m%d"),
+                    (candidate_union_end + timedelta(days=1)).strftime("%Y%m%d"),
                     *seq_values,
                 ),
             )
@@ -980,6 +992,108 @@ def rolling_backtest_positions(
     return ranking
 
 
+def cross_validate_position(
+    cross_rankings: dict[str, list[dict[str, Any]]],
+    lookback_mode: str,
+) -> tuple[int, dict[str, Any]]:
+    """在三个回看区间的回测排行里交叉验证，选出稳定靠前的名次。
+
+    规则（逐级放宽）：
+    1. 三个区间都排进前 CROSS_VALIDATION_TOP_K 名 -> 候选
+    2. 若无人满足 -> 至少两个区间排进前 K 名 -> 候选
+    3. 若仍无人 -> 全部名次按三区间平均排名参与
+    候选内排序：三区间名次之和升序 -> 三区间 avg_hits 总和降序 -> 所选区间名次 -> 名次号
+    """
+    mode_labels = STRATEGY_LOOKBACK_LABELS
+    mode_ranks: dict[str, dict[int, int]] = {}
+    mode_stats: dict[str, dict[int, dict[str, Any]]] = {}
+    for mode, entries in cross_rankings.items():
+        mode_ranks[mode] = {item["position"]: idx + 1 for idx, item in enumerate(entries)}
+        mode_stats[mode] = {item["position"]: item for item in entries}
+
+    def rank_of(position: int, mode: str) -> int:
+        return mode_ranks[mode].get(position, 99)
+
+    def rank_sum(position: int) -> int:
+        return sum(rank_of(position, mode) for mode in cross_rankings)
+
+    def total_avg_hits(position: int) -> float:
+        return sum(
+            mode_stats[mode][position]["avg_hits"]
+            for mode in cross_rankings
+            if position in mode_stats[mode]
+        )
+
+    def modes_in_top_k(position: int) -> int:
+        return sum(
+            1
+            for mode in cross_rankings
+            if rank_of(position, mode) <= CROSS_VALIDATION_TOP_K
+        )
+
+    positions = list(range(1, 11))
+    strict_pool = [p for p in positions if modes_in_top_k(p) == len(cross_rankings)]
+    relaxed_pool = [p for p in positions if modes_in_top_k(p) >= 2]
+    if strict_pool:
+        pool, rule = strict_pool, (
+            f"三个回看区间（{'、'.join(mode_labels[m] for m in cross_rankings)}）"
+            f"回测均排名前 {CROSS_VALIDATION_TOP_K}"
+        )
+        strict_passed = True
+    elif relaxed_pool:
+        pool, rule = relaxed_pool, (
+            "三个回看区间无全部靠前的名次，放宽为至少两个区间"
+            f"排名前 {CROSS_VALIDATION_TOP_K}"
+        )
+        strict_passed = False
+    else:
+        pool, rule = positions, "交叉验证无显著名次，按三区间平均排名选取"
+        strict_passed = False
+
+    pool.sort(
+        key=lambda p: (rank_sum(p), -total_avg_hits(p), rank_of(p, lookback_mode), p)
+    )
+    chosen = pool[0]
+
+    detail = {
+        "rule": rule,
+        "top_k": CROSS_VALIDATION_TOP_K,
+        "strict_passed": strict_passed,
+        "chosen_mode_rank": rank_of(chosen, lookback_mode),
+        "modes": {
+            mode: {
+                "label": mode_labels[mode],
+                "ranking": [
+                    {
+                        "position": item["position"],
+                        "rank": rank_of(item["position"], mode),
+                        "win_rate": item["win_rate"],
+                        "avg_hits": item["avg_hits"],
+                        "windows": item["windows"],
+                    }
+                    for item in entries
+                ],
+            }
+            for mode, entries in cross_rankings.items()
+        },
+        "selected": {
+            "position": chosen,
+            "ranks": {mode: rank_of(chosen, mode) for mode in cross_rankings},
+            "win_rates": {
+                mode: mode_stats[mode][chosen]["win_rate"]
+                for mode in cross_rankings
+                if chosen in mode_stats.get(mode, {})
+            },
+            "avg_hits": {
+                mode: mode_stats[mode][chosen]["avg_hits"]
+                for mode in cross_rankings
+                if chosen in mode_stats.get(mode, {})
+            },
+        },
+    }
+    return chosen, detail
+
+
 def build_strategy(
     issue_no: str,
     lookback_mode: str = "recent_1m",
@@ -1002,16 +1116,22 @@ def build_strategy(
         )
         for issue, seq in zip(issue_nos, seq_values)
     ]
-    ranking = rolling_backtest_positions(
-        context["issue_no"],
-        context["lookback_mode"],
-        analyses,
-        context["backtest_rows"],
-        chase_count,
-        context["daily_counts"],
-        context["daily_seq_counts"],
+    cross_rankings = {
+        mode: rolling_backtest_positions(
+            context["issue_no"],
+            mode,
+            analyses,
+            context["backtest_rows"],
+            chase_count,
+            context["daily_counts"],
+            context["daily_seq_counts"],
+        )
+        for mode in CROSS_VALIDATION_MODES
+    }
+    ranking = cross_rankings[context["lookback_mode"]]
+    recommended_position, cross_validation = cross_validate_position(
+        cross_rankings, context["lookback_mode"]
     )
-    recommended_position = ranking[0]["position"] if ranking else 1
     manual_position = manual_position or recommended_position
     top5_maps = [position_top5_map(analysis) for analysis in analyses]
     auto_run = build_run_rows(issue_nos, top5_maps, recommended_position, context["issue_rows"])
@@ -1028,6 +1148,7 @@ def build_strategy(
         "recommended_position": recommended_position,
         "manual_position": manual_position,
         "ranking": ranking,
+        "cross_validation": cross_validation,
         "auto_run": auto_run,
         "manual_run": manual_run,
     }

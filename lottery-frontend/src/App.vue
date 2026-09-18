@@ -32,6 +32,14 @@
             <el-icon><Aim /></el-icon>
             <span>6期追号策略</span>
           </el-menu-item>
+          <el-menu-item index="batch">
+            <el-icon><Histogram /></el-icon>
+            <span>批量追号统计</span>
+          </el-menu-item>
+          <el-menu-item index="batchRecords">
+            <el-icon><Document /></el-icon>
+            <span>已落库记录</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -625,6 +633,30 @@
           <ChaseStrategy />
         </section>
 
+        <section v-else-if="activeTab === 'batch'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">批量追号统计</h2>
+              <p class="page-subtitle">
+                选定日期与序号区间，对该区间每个起始期号、每个名次批量模拟连续追号，统计并记录「全中 / 全不中」的起始期号与名次，可一键写入 chase_batch_result 表。
+              </p>
+            </div>
+          </div>
+          <BatchChase />
+        </section>
+
+        <section v-else-if="activeTab === 'batchRecords'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">已落库记录</h2>
+              <p class="page-subtitle">
+                查询 chase_batch_result 表中已落库的「全中 / 全不中」明细，支持日期区间、期号、序号、名次、结果、是否推荐名次与统计口径等条件组合筛选。
+              </p>
+            </div>
+          </div>
+          <BatchRecords />
+        </section>
+
         <section v-else>
           <div class="page-header">
             <div>
@@ -760,9 +792,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload } from '@element-plus/icons-vue'
+import { DataAnalysis, Delete, Document, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload } from '@element-plus/icons-vue'
 import Top5Analysis from './components/Top5Analysis.vue'
 import ChaseStrategy from './components/ChaseStrategy.vue'
+import BatchChase from './components/BatchChase.vue'
+import BatchRecords from './components/BatchRecords.vue'
 
 const formatCurrentDate = () => {
   const now = new Date()

@@ -15,7 +15,7 @@
 - `lottery-backend/Dockerfile`
 - `lottery-frontend/Dockerfile`
 - `lottery-frontend/nginx.conf`
-- `analyzer-service/Dockerfile`（单期Top5 / 6期追号策略分析服务）
+- `analyzer-service/Dockerfile`（分析接口服务，纯接口无页面：单期Top5 / 6期追号策略 / 批量追号统计）
 
 这套配置的职责是:
 
@@ -274,13 +274,29 @@ http://你的服务器IP/
 
 ## 13. 分析服务（analyzer）
 
-`analyzer-service/` 是一个独立的 Python 服务，提供「单期Top5」和「6期追号策略」两个 Tab 的接口:
+`analyzer-service/` 是一个独立的 Python 服务，**只提供接口、不含任何页面**——所有界面统一在主应用
+（`lottery-frontend`）里，对应「单期Top5」「6期追号策略」「批量追号统计」三个页面。
+
+接口清单:
 
 - `POST /api/analyze`: 单期 Top5 分析
 - `POST /api/strategy`: 6期追号策略
+- `POST /api/batch/run` / `POST /api/batch/save`、`GET /api/batch/status|result|saved`: 批量追号统计
+- `GET /health`: 健康检查，返回服务信息与接口清单（`GET /` 同义）
+
+批量追号统计的落库行为：
+
+- `POST /api/batch/run` 默认 `auto_save=true`，统计跑完自动写入 `chase_batch_result`，
+  前端不再提供「写入数据库」按钮；需要只算不写时传 `auto_save=false`。
+- 落库只覆盖「同 日期 + 同口径（lookback_mode / top_k / chase_count）+ 本次序号区间」的行，
+  分区间多次统计不会互相删除，同参数重跑幂等。
+- `GET /api/batch/saved` 支持条件查询：`date` 或 `date_start`+`date_end`、`issue_no`（前缀）、
+  `issue_suffix`（后缀）、`seq_start`+`seq_end`、`position`、`result`、`is_recommended`，
+  配合 `page`+`size` 分页；返回 `total` / `pages` / `summary`（全中、全不中、
+  推荐名次及其全中·全不中、涉及日期数）/ `rows`。
 
 Docker 部署时它作为 `analyzer` 服务随 `docker compose up -d --build` 一起启动，
-Nginx 已把 `/analyzer/` 反代到该服务，前端两个新 Tab 无需额外配置。
+Nginx 已把 `/analyzer/` 反代到该服务，前端各页面无需额外配置。
 
 数据库连接通过环境变量注入（默认值见 `analyzer-service/app.py`）:
 

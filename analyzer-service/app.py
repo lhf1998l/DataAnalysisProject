@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import uuid
 from calendar import monthrange
 from datetime import date, timedelta
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pymysql
 
@@ -1266,12 +1268,330 @@ def build_strategy(
     }
 
 
-class Handler(SimpleHTTPRequestHandler):
+# ---------------------------------------------------------------------------
+# 批量追号统计：一次性载入 + 内存缓存，按日期后台跑，前端轮询进度
+# ---------------------------------------------------------------------------
+
+BATCH_JOBS: dict[str, dict[str, Any]] = {}
+BATCH_LOCK = threading.Lock()
+MAX_BATCH_JOBS = 6
+
+
+def start_batch_job(payload: dict[str, Any]) -> str:
+    from batch_engine import BatchRunner, parse_date
+
+    if payload.get("date"):
+        raw = str(payload["date"]).replace("-", "").strip()
+        if len(raw) != 8 or not raw.isdigit():
+            raise InputError("日期格式应为 yyyyMMdd")
+    else:
+        raise InputError("请选择日期")
+    target = parse_date(raw)
+
+    job_id = uuid.uuid4().hex[:12]
+    job: dict[str, Any] = {
+        "id": job_id,
+        "date": raw,
+        "state": "running",
+        "progress": 0.0,
+        "message": "排队中…",
+        "result": None,
+        "error": None,
+        "saved": 0,
+        "save_error": None,
+    }
+    with BATCH_LOCK:
+        BATCH_JOBS[job_id] = job
+        while len(BATCH_JOBS) > MAX_BATCH_JOBS:
+            BATCH_JOBS.pop(next(iter(BATCH_JOBS)))
+
+    params = dict(
+        target_date=target,
+        seq_start=int(payload.get("seq_start", 540) or 540),
+        seq_end=int(payload.get("seq_end", 1200) or 1200),
+        lookback_mode=payload.get("lookback_mode") or "recent_2m",
+        top_k=int(payload.get("top_k", 5) or 5),
+        position_count=int(payload.get("position_count", 1) or 1),
+        chase_count=int(payload.get("chase_count", 6) or 6),
+    )
+    if params["lookback_mode"] not in STRATEGY_LOOKBACK_LABELS:
+        raise InputError("回看范围无效")
+    if params["seq_end"] < params["seq_start"]:
+        raise InputError("结束序号不能小于起始序号")
+
+    def progress(pct: float, message: str) -> None:
+        job["progress"] = round(float(pct), 4)
+        job["message"] = message
+
+    # 统计完成后自动落库（前端不再提供「写入数据库」按钮）
+    auto_save = bool(payload.get("auto_save", True))
+
+    def work() -> None:
+        try:
+            runner = BatchRunner(progress=progress, **params)
+            job["result"] = runner.run()
+            if auto_save:
+                job["message"] = "正在写入数据库…"
+                try:
+                    from batch_engine import save_result
+
+                    job["saved"] = save_result(job["result"])
+                except Exception as exc:  # noqa: BLE001 - 落库失败不应让统计结果作废
+                    job["save_error"] = f"{type(exc).__name__}: {exc}"
+            job["state"] = "done"
+        except Exception as exc:  # noqa: BLE001 - 后台线程需要兜底
+            job["state"] = "error"
+            job["error"] = f"{type(exc).__name__}: {exc}"
+
+    threading.Thread(target=work, name=f"batch-{job_id}", daemon=True).start()
+    return job_id
+
+
+def get_batch_job(job_id: str) -> dict[str, Any]:
+    with BATCH_LOCK:
+        job = BATCH_JOBS.get(job_id)
+    if not job:
+        raise InputError("任务不存在或已过期")
+    return job
+
+
+def save_batch_job(job_id: str) -> int:
+    from batch_engine import save_result
+
+    job = get_batch_job(job_id)
+    if job["state"] != "done" or not job["result"]:
+        raise InputError("任务尚未完成，无法保存")
+    count = save_result(job["result"])
+    job["saved"] = count
+    return count
+
+
+SAVED_PAGE_SIZE_DEFAULT = 50
+SAVED_PAGE_SIZE_MAX = 500
+
+
+def _clean_date(value: str, label: str) -> str:
+    value = (value or "").replace("-", "").strip()
+    if value and (len(value) != 8 or not value.isdigit()):
+        raise InputError(f"{label}格式应为 yyyyMMdd")
+    return value
+
+
+def _clean_int(value: str, label: str) -> int | None:
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise InputError(f"{label}应为整数") from None
+
+
+def query_saved_rows(query: dict[str, list[str]]) -> dict[str, Any]:
+    """按条件分页查询 chase_batch_result。
+
+    支持条件：date（单日，兼容旧调用）/ date_start + date_end（日期区间）/
+    issue_no（期号前缀）/ issue_suffix（期号后缀）/ seq_start + seq_end（序号区间）/
+    position / result / is_recommended；page + size 控制分页。
+    """
+
+    def one(key: str) -> str:
+        return (query.get(key, [""])[0] or "").strip()
+
+    where: list[str] = []
+    args: list[Any] = []
+
+    date = _clean_date(one("date"), "日期")
+    date_start = _clean_date(one("date_start"), "起始日期")
+    date_end = _clean_date(one("date_end"), "结束日期")
+    if date:
+        where.append("target_date = %s")
+        args.append(date)
+    else:
+        if date_start:
+            where.append("target_date >= %s")
+            args.append(date_start)
+        if date_end:
+            where.append("target_date <= %s")
+            args.append(date_end)
+
+    issue_no = one("issue_no")
+    if issue_no:
+        if not issue_no.isdigit():
+            raise InputError("期号应为数字")
+        where.append("issue_no LIKE %s")
+        args.append(f"{issue_no}%")
+
+    issue_suffix = one("issue_suffix")
+    if issue_suffix:
+        if not issue_suffix.isdigit():
+            raise InputError("期号后缀应为数字")
+        where.append("issue_no LIKE %s")
+        args.append(f"%{issue_suffix}")
+
+    seq_start = _clean_int(one("seq_start"), "起始序号")
+    if seq_start is not None:
+        where.append("seq_no >= %s")
+        args.append(seq_start)
+    seq_end = _clean_int(one("seq_end"), "结束序号")
+    if seq_end is not None:
+        where.append("seq_no <= %s")
+        args.append(seq_end)
+
+    position = _clean_int(one("position"), "名次")
+    if position is not None:
+        where.append("position = %s")
+        args.append(position)
+
+    result_filter = one("result")
+    if result_filter:
+        if result_filter not in ("全中", "全不中"):
+            raise InputError("结果只能为 全中 或 全不中")
+        where.append("result = %s")
+        args.append(result_filter)
+
+    rec_raw = one("is_recommended")
+    if rec_raw:
+        if rec_raw in ("1", "true", "True", "是"):
+            where.append("is_recommended = 1")
+        elif rec_raw in ("0", "false", "False", "否"):
+            where.append("is_recommended = 0")
+        else:
+            raise InputError("是否推荐名次只能为 是/否")
+
+    where_sql = f" WHERE {' AND '.join(where)}" if where else ""
+
+    page = _clean_int(one("page"), "页码") or 1
+    page = max(1, page)
+    size = _clean_int(one("size"), "每页条数") or SAVED_PAGE_SIZE_DEFAULT
+    size = max(1, min(SAVED_PAGE_SIZE_MAX, size))
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(result = '全中'), 0) AS hit,
+                       COALESCE(SUM(result = '全不中'), 0) AS miss,
+                       COALESCE(SUM(is_recommended = 1), 0) AS rec,
+                       COALESCE(SUM(is_recommended = 1 AND result = '全中'), 0) AS rec_hit,
+                       COALESCE(SUM(is_recommended = 1 AND result = '全不中'), 0) AS rec_miss,
+                       COUNT(DISTINCT target_date) AS date_count
+                FROM chase_batch_result{where_sql}
+                """,
+                args,
+            )
+            stat = cur.fetchone()
+            cur.execute(
+                f"""
+                SELECT target_date, issue_no, seq_no, position, is_recommended, recommended_position,
+                       result, hit_count, predicted, chase_count, top_k, lookback_mode
+                FROM chase_batch_result{where_sql}
+                ORDER BY target_date DESC, seq_no, position
+                LIMIT %s OFFSET %s
+                """,
+                args + [size, (page - 1) * size],
+            )
+            rows = cur.fetchall()
+
+    for row in rows:
+        row["seq_no"] = int(row["seq_no"])
+        row["position"] = int(row["position"])
+        row["is_recommended"] = bool(row["is_recommended"])
+        row["hit_count"] = int(row["hit_count"])
+        row["chase_count"] = int(row["chase_count"])
+        row["top_k"] = int(row["top_k"])
+        if row.get("predicted"):
+            row["predicted"] = json.loads(row["predicted"])
+
+    total = int(stat["total"] or 0)
+    return {
+        "date": date,
+        "count": total,
+        "total": total,
+        "page": page,
+        "size": size,
+        "pages": -(-total // size) if total else 0,
+        "summary": {
+            "全中": int(stat["hit"]),
+            "全不中": int(stat["miss"]),
+            "推荐名次": int(stat["rec"]),
+            "推荐名次全中": int(stat["rec_hit"]),
+            "推荐名次全不中": int(stat["rec_miss"]),
+            "涉及日期数": int(stat["date_count"]),
+        },
+        "rows": rows,
+    }
+
+
+SERVICE_INFO = {
+    "service": "lottery-analyzer",
+    "mode": "api-only",
+    "note": "本服务只提供接口，界面统一在主应用（lottery-frontend，开发环境 5173 / 生产 nginx 80）。",
+    "endpoints": [
+        "POST /api/analyze",
+        "POST /api/strategy",
+        "POST /api/batch/run",
+        "POST /api/batch/save",
+        "GET  /api/batch/status?job_id=",
+        "GET  /api/batch/result?job_id=",
+        "GET  /api/batch/saved?date=",
+    ],
+    "batch_saved_filters": [
+        "date / date_start + date_end",
+        "issue_no（前缀） / issue_suffix（后缀）",
+        "seq_start + seq_end",
+        "position / result / is_recommended",
+        "page + size（分页）",
+    ],
+    "batch_run_note": "POST /api/batch/run 默认 auto_save=true，统计完成后自动写入 chase_batch_result。",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LotteryAnalyzer/1.0"
+
     def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/":
-            self.path = "/index.html"
-        return super().do_GET()
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/health", "/api"):
+            self.send_json(200, SERVICE_INFO)
+            return
+        if path.startswith("/api/batch/"):
+            try:
+                query = parse_qs(parsed.query)
+                if path == "/api/batch/status":
+                    job = get_batch_job(query.get("job_id", [""])[0])
+                    self.send_json(
+                        200,
+                        {
+                            "job_id": job["id"],
+                            "date": job["date"],
+                            "state": job["state"],
+                            "progress": job["progress"],
+                            "message": job["message"],
+                            "error": job["error"],
+                            "saved": job["saved"],
+                            "save_error": job.get("save_error"),
+                        },
+                    )
+                    return
+                if path == "/api/batch/result":
+                    job = get_batch_job(query.get("job_id", [""])[0])
+                    self.send_json(200, {"job_id": job["id"], "state": job["state"], "result": job["result"]})
+                    return
+                if path == "/api/batch/saved":
+                    self.send_json(200, query_saved_rows(query))
+                    return
+                self.send_error(404)
+            except InputError as exc:
+                self.send_json(400, {"detail": str(exc)})
+            except pymysql.MySQLError as exc:
+                self.send_json(502, {"detail": f"database error: {exc}"})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json(500, {"detail": f"server error: {exc}"})
+            return
+        self.send_json(404, {"detail": f"not found: {path}"})
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -1298,6 +1618,12 @@ class Handler(SimpleHTTPRequestHandler):
                 )
                 self.send_json(200, data)
                 return
+            if path == "/api/batch/run":
+                self.send_json(202, {"job_id": start_batch_job(payload)})
+                return
+            if path == "/api/batch/save":
+                self.send_json(200, {"saved": save_batch_job(str(payload.get("job_id", "")))})
+                return
             self.send_error(404)
         except InputError as exc:
             self.send_json(400, {"detail": str(exc)})
@@ -1319,5 +1645,5 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", "8765"))
     host = os.getenv("HOST", "127.0.0.1")
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"网页已启动：http://{host}:{port}")
+    print(f"分析服务已启动（纯接口模式）：http://{host}:{port}   健康检查 GET /health", flush=True)
     server.serve_forever()

@@ -90,3 +90,17 @@
 
 
 -- 变动规则分析页面新增一键保存按钮，该按钮在选择完日期后可点击，不选名次，不点分析，直接在点击一键保存时，同时做分析+保存，把某个日期下1-10名的分析结果全部保存到变动分析记录表 --已完成
+
+-- 新增功能：批量追号统计。选择日期后，对该日 540~1200 每个起始期号、1-10 每个名次，按「近两月 / 按推荐 / Top5 / 1 名次 / 连续6期」口径批量预测，统计并记录每个名次 6 期「全中 / 全不中」的起始期号；结果落库到 chase_batch_result 表（字段：期号、名次、是否当期推荐名次、全中/全不中，另附推荐名次、命中数、6期预测号码等）。analyzer 控制台新增「批量追号统计」页签：选日期 + 序号区间 + 回看范围 + Top 宽度 + 连续期数即可提交，带进度条与明细表。
+   - 实现：analyzer-service/batch_engine.py，一次性载入 + 日前缀和 + 按 (日期, 序号, 回看区间) 记忆化预测，661 个起始期号约 30 秒跑完（原逐期查库口径为小时级）。
+   - 接口：POST /api/batch/run（后台任务）、GET /api/batch/status|result、POST /api/batch/save、GET /api/batch/saved?date=
+   - 校验：analyzer-service/validate_batch.py，与 app.build_strategy 逐字段差分比对，抽样期号全部一致。
+   - 已验证：2026-09-17 共 661 个起始期号，全中 102 条、全不中 97 条（各约 1.5%，与理论 1.5625% 吻合）--已完成
+
+-- 调整：批量追号统计从 analyzer 独立控制台迁入主应用。侧边栏新增第 7 个菜单「批量追号统计」，对应新组件 lottery-frontend/src/components/BatchChase.vue（与 Top5Analysis / ChaseStrategy 同级），接口走 /analyzer/api/batch/*（Vite 代理 /analyzer → 127.0.0.1:8765）。页面含：日期 + 序号区间 + 回看范围 + 追号宽度 + 连续期数控件、实时进度条、统计口径/结果分布/推荐名次分布三块面板、可筛选的全中·全不中明细表（含每期预测号码）、写入数据库按钮与已落库记录表。analyzer 自带的控制台页签保留（该控制台本就与主应用并行维护 单期Top5 / 6期追号 两个页签）。--已完成
+
+-- 调整：analyzer 控制台整体下线，analyzer 服务改为纯接口服务，界面只维护主应用。删除 analyzer-service/index.html 与 analyzer-service/static/（app.js、styles.css）；app.py 基类由 SimpleHTTPRequestHandler 改为 BaseHTTPRequestHandler，去掉静态文件服务，新增 GET / 与 GET /health 返回服务信息与接口清单，未知路径返回 JSON 404。副作用：不再把工作目录当网站根目录，/app.py、/batch_engine.py 等源码不再可被下载（此前为源码泄露）。同时修复 analyzer-service/Dockerfile 漏拷 batch_engine.py 的问题（此前 Docker 部署下批量追号统计必然报错），并把 start.bat 注释与 DEPLOY.md 第 13 节同步更新。--已完成
+
+-- 调整：批量追号统计交互改造。1) 去掉「写入数据库」按钮，POST /api/batch/run 默认 auto_save=true，统计完成后自动落库（落库失败不影响统计结果，错误经 status 的 save_error 返回），前端改为在统计完成后直接提示「已自动写入 chase_batch_result N 行」。2) 「已落库记录」独立成主应用侧边栏第 8 项「已落库记录」，新组件 lottery-frontend/src/components/BatchRecords.vue；后端 GET /api/batch/saved 由「按单日期全量返回」升级为条件查询 + 分页，支持 date 或 date_start/date_end、issue_no 前缀、seq_start/seq_end、position、result、is_recommended、lookback_mode、top_k、chase_count，配合 page/size，返回 total/pages/summary/rows；非法参数返回 400 并给出中文原因。--已完成
+
+-- 调整：「已落库记录」页面查询条件改造。1) 新增「期号后缀」条件（后端参数 issue_suffix，按 issue_no 尾部匹配 LIKE %值），位于「期号」前缀条件旁，支持与日期/序号/名次/结果/推荐名次等组合；非数字后缀返回 400「期号后缀应为数字」。2) 去掉「回看范围」「追号宽度」「连续期数」三个查询条件（前端控件、buildParams、reset 同步移除，后端 query_saved_rows 不再解析 lookback_mode / top_k / chase_count，SERVICE_INFO 与 DEPLOY.md 说明同步更新；表格「口径」列仍展示落库行的对应字段）。--已完成

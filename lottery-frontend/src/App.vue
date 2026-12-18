@@ -40,6 +40,10 @@
             <el-icon><Document /></el-icon>
             <span>已落库记录</span>
           </el-menu-item>
+          <el-menu-item index="failure">
+            <el-icon><Warning /></el-icon>
+            <span>实际失败记录</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -657,6 +661,18 @@
           <BatchRecords />
         </section>
 
+        <section v-else-if="activeTab === 'failure'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">实际失败记录</h2>
+              <p class="page-subtitle">
+                手工记录实际投注失败的情况：日期、期号、推荐规则、实际下注规则四个字段全部手动录入，可随时编辑，支持按关键字与日期区间搜索。
+              </p>
+            </div>
+          </div>
+          <ActualFailure />
+        </section>
+
         <section v-else>
           <div class="page-header">
             <div>
@@ -792,11 +808,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Document, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload } from '@element-plus/icons-vue'
+import { DataAnalysis, Delete, Document, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload, Warning } from '@element-plus/icons-vue'
 import Top5Analysis from './components/Top5Analysis.vue'
 import ChaseStrategy from './components/ChaseStrategy.vue'
 import BatchChase from './components/BatchChase.vue'
 import BatchRecords from './components/BatchRecords.vue'
+import ActualFailure from './components/ActualFailure.vue'
 
 const formatCurrentDate = () => {
   const now = new Date()

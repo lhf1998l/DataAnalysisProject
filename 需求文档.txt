@@ -104,3 +104,7 @@
 -- 调整：批量追号统计交互改造。1) 去掉「写入数据库」按钮，POST /api/batch/run 默认 auto_save=true，统计完成后自动落库（落库失败不影响统计结果，错误经 status 的 save_error 返回），前端改为在统计完成后直接提示「已自动写入 chase_batch_result N 行」。2) 「已落库记录」独立成主应用侧边栏第 8 项「已落库记录」，新组件 lottery-frontend/src/components/BatchRecords.vue；后端 GET /api/batch/saved 由「按单日期全量返回」升级为条件查询 + 分页，支持 date 或 date_start/date_end、issue_no 前缀、seq_start/seq_end、position、result、is_recommended、lookback_mode、top_k、chase_count，配合 page/size，返回 total/pages/summary/rows；非法参数返回 400 并给出中文原因。--已完成
 
 -- 调整：「已落库记录」页面查询条件改造。1) 新增「期号后缀」条件（后端参数 issue_suffix，按 issue_no 尾部匹配 LIKE %值），位于「期号」前缀条件旁，支持与日期/序号/名次/结果/推荐名次等组合；非数字后缀返回 400「期号后缀应为数字」。2) 去掉「回看范围」「追号宽度」「连续期数」三个查询条件（前端控件、buildParams、reset 同步移除，后端 query_saved_rows 不再解析 lookback_mode / top_k / chase_count，SERVICE_INFO 与 DEPLOY.md 说明同步更新；表格「口径」列仍展示落库行的对应字段）。--已完成
+
+-- 新增功能：实际失败记录。主应用侧边栏新增「实际失败记录」菜单（第 9 项），手工记录实际投注失败的情况：日期、期号、推荐规则、实际下注规则四个字段全部手动录入、可随时编辑，支持关键字（期号/推荐规则/实际下注规则模糊匹配）与日期区间搜索，分页展示，按日期倒序。数据落在 analyzer 侧新建的 actual_failure_record 表（首次调用接口自动建表），接口为 GET /analyzer/api/failure/list 与 POST /analyzer/api/failure/create|update|delete，非法参数返回 400 + 中文原因（日期合法性、期号 8~16 位数字、规则必填且 <=500 字符）。--已完成
+
+-- 调整：实际失败记录新增「规则策略」字段（一同 / 二同 / 三同，单选下拉）。表 actual_failure_record 加列 rule_strategy（存量表首次调用接口时自动 ALTER 补列，旧行该列为空）；新增与编辑表单必选，列表以标签展示；查询条件同步增加规则策略筛选（与关键字、日期区间可组合）；接口层面 create/update 校验策略取值（非法返回 400「规则策略只能为 一同 / 二同 / 三同」），list 支持 rule_strategy 精确筛选。--已完成

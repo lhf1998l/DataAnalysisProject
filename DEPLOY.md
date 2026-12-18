@@ -282,6 +282,7 @@ http://你的服务器IP/
 - `POST /api/analyze`: 单期 Top5 分析
 - `POST /api/strategy`: 6期追号策略
 - `POST /api/batch/run` / `POST /api/batch/save`、`GET /api/batch/status|result|saved`: 批量追号统计
+- `GET /api/failure/list`、`POST /api/failure/create|update|delete`: 实际失败记录（手动录入的 CRUD）
 - `GET /health`: 健康检查，返回服务信息与接口清单（`GET /` 同义）
 
 批量追号统计的落库行为：
@@ -294,6 +295,15 @@ http://你的服务器IP/
   `issue_suffix`（后缀）、`seq_start`+`seq_end`、`position`、`result`、`is_recommended`，
   配合 `page`+`size` 分页；返回 `total` / `pages` / `summary`（全中、全不中、
   推荐名次及其全中·全不中、涉及日期数）/ `rows`。
+
+实际失败记录（`actual_failure_record` 表，字段全部手工录入）：
+
+- 四个业务字段：`record_date`（日期，yyyyMMdd）、`issue_no`（期号，8~16 位数字）、
+  `recommended_rule`（推荐规则）、`actual_rule`（实际下注规则），均必填，规则字段最长 500 字符。
+- 表在首次调用任一 failure 接口时自动创建（`CREATE TABLE IF NOT EXISTS`）。
+- `GET /api/failure/list` 支持 `keyword`（模糊匹配期号/推荐规则/实际下注规则）、
+  `date_from`+`date_to`（日期区间）、`page`+`size` 分页，按日期倒序返回。
+- `POST /api/failure/delete` 接受 `{"ids": [1, 2]}` 批量删除；非法参数返回 400 + 中文原因。
 
 Docker 部署时它作为 `analyzer` 服务随 `docker compose up -d --build` 一起启动，
 Nginx 已把 `/analyzer/` 反代到该服务，前端各页面无需额外配置。

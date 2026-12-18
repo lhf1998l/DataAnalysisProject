@@ -1377,12 +1377,13 @@ def _clean_date(value: str, label: str) -> str:
     return value
 
 
-def _clean_int(value: str, label: str) -> int | None:
-    value = (value or "").strip()
-    if not value:
+def _clean_int(value: Any, label: str) -> int | None:
+    # 兼容 query string（str）与 JSON body（int）两种来源
+    text = str(value if value is not None else "").strip()
+    if not text:
         return None
     try:
-        return int(value)
+        return int(text)
     except ValueError:
         raise InputError(f"{label}应为整数") from None
 
@@ -1524,6 +1525,229 @@ def query_saved_rows(query: dict[str, list[str]]) -> dict[str, Any]:
     }
 
 
+FAILURE_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS actual_failure_record (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  record_date CHAR(8) NOT NULL COMMENT '投注日期 yyyyMMdd',
+  issue_no VARCHAR(16) NOT NULL COMMENT '期号',
+  rule_strategy VARCHAR(8) NULL COMMENT '规则策略：一同/二同/三同',
+  recommended_rule VARCHAR(500) NOT NULL COMMENT '推荐规则',
+  actual_rule VARCHAR(500) NOT NULL COMMENT '实际下注规则',
+  create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  KEY idx_record_date (record_date),
+  KEY idx_issue_no (issue_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='实际投注失败记录（全部字段手工录入）'
+"""
+
+FAILURE_FIELDS = ("record_date", "issue_no", "rule_strategy", "recommended_rule", "actual_rule")
+FAILURE_TEXT_MAX = 500
+RULE_STRATEGIES = ("一同", "二同", "三同")
+
+
+def _clean_failure_date(value: Any) -> str:
+    text = str(value or "").replace("-", "").replace("/", "").strip()
+    if not text:
+        raise InputError("日期不能为空")
+    if len(text) != 8 or not text.isdigit():
+        raise InputError("日期格式应为 yyyyMMdd 或 yyyy-MM-dd")
+    try:
+        date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+    except ValueError:
+        raise InputError(f"日期不存在：{text}") from None
+    return text
+
+
+def _clean_failure_text(value: Any, label: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise InputError(f"{label}不能为空")
+    if len(text) > FAILURE_TEXT_MAX:
+        raise InputError(f"{label}长度不能超过 {FAILURE_TEXT_MAX} 个字符")
+    return text
+
+
+def ensure_failure_table(cur) -> None:
+    cur.execute(FAILURE_TABLE_DDL)
+    # 兼容旧表（2026-10-15 之前建的没有 rule_strategy 列）
+    cur.execute(
+        """
+        SELECT COUNT(*) AS c FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'actual_failure_record'
+          AND COLUMN_NAME = 'rule_strategy'
+        """
+    )
+    if not int(cur.fetchone()["c"] or 0):
+        cur.execute(
+            "ALTER TABLE actual_failure_record "
+            "ADD COLUMN rule_strategy VARCHAR(8) NULL COMMENT '规则策略：一同/二同/三同' AFTER issue_no"
+        )
+
+
+def _failure_payload(payload: dict[str, Any]) -> dict[str, str]:
+    issue_no = _clean_failure_text(payload.get("issue_no"), "期号")
+    if not issue_no.isdigit():
+        raise InputError("期号应为数字")
+    if not 8 <= len(issue_no) <= 16:
+        raise InputError("期号长度应为 8~16 位数字")
+    strategy = str(payload.get("rule_strategy") or "").strip()
+    if strategy not in RULE_STRATEGIES:
+        raise InputError("规则策略只能为 一同 / 二同 / 三同")
+    return {
+        "record_date": _clean_failure_date(payload.get("record_date")),
+        "issue_no": issue_no,
+        "rule_strategy": strategy,
+        "recommended_rule": _clean_failure_text(payload.get("recommended_rule"), "推荐规则"),
+        "actual_rule": _clean_failure_text(payload.get("actual_rule"), "实际下注规则"),
+    }
+
+
+def query_failure_rows(query: dict[str, list[str]]) -> dict[str, Any]:
+    """条件分页查询 actual_failure_record。
+
+    支持条件：keyword（模糊匹配期号 / 推荐规则 / 实际下注规则）、rule_strategy（一同/二同/三同）、
+    date_from + date_to（日期区间）；page + size 控制分页。
+    """
+
+    def one(key: str) -> str:
+        return (query.get(key, [""])[0] or "").strip()
+
+    where: list[str] = []
+    args: list[Any] = []
+
+    keyword = one("keyword")
+    if keyword:
+        where.append("(issue_no LIKE %s OR recommended_rule LIKE %s OR actual_rule LIKE %s)")
+        like = f"%{keyword}%"
+        args.extend([like, like, like])
+
+    date_from = one("date_from")
+    if date_from:
+        where.append("record_date >= %s")
+        args.append(_clean_failure_date(date_from))
+    date_to = one("date_to")
+    if date_to:
+        where.append("record_date <= %s")
+        args.append(_clean_failure_date(date_to))
+
+    strategy = one("rule_strategy")
+    if strategy:
+        if strategy not in RULE_STRATEGIES:
+            raise InputError("规则策略只能为 一同 / 二同 / 三同")
+        where.append("rule_strategy = %s")
+        args.append(strategy)
+
+    where_sql = f" WHERE {' AND '.join(where)}" if where else ""
+
+    page = _clean_int(one("page"), "页码") or 1
+    page = max(1, page)
+    size = _clean_int(one("size"), "每页条数") or SAVED_PAGE_SIZE_DEFAULT
+    size = max(1, min(SAVED_PAGE_SIZE_MAX, size))
+
+    with connect() as conn:
+        with conn.cursor() as cur:
+            ensure_failure_table(cur)
+            cur.execute(f"SELECT COUNT(*) AS total FROM actual_failure_record{where_sql}", args)
+            total = int(cur.fetchone()["total"] or 0)
+            cur.execute(
+                """
+                SELECT id, record_date, issue_no, rule_strategy, recommended_rule, actual_rule,
+                       create_time, update_time
+                FROM actual_failure_record{where_sql}
+                ORDER BY record_date DESC, issue_no DESC, id DESC
+                LIMIT %s OFFSET %s
+                """.format(where_sql=where_sql),
+                args + [size, (page - 1) * size],
+            )
+            rows = cur.fetchall()
+
+    return {
+        "total": total,
+        "count": total,
+        "page": page,
+        "size": size,
+        "pages": -(-total // size) if total else 0,
+        "rows": rows,
+    }
+
+
+def create_failure_row(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _failure_payload(payload)
+    with connect() as conn:
+        with conn.cursor() as cur:
+            ensure_failure_table(cur)
+            cur.execute(
+                """
+                INSERT INTO actual_failure_record
+                    (record_date, issue_no, rule_strategy, recommended_rule, actual_rule)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    data["record_date"],
+                    data["issue_no"],
+                    data["rule_strategy"],
+                    data["recommended_rule"],
+                    data["actual_rule"],
+                ),
+            )
+            new_id = int(cur.lastrowid)
+        conn.commit()
+    return {"id": new_id, **data}
+
+
+def update_failure_row(payload: dict[str, Any]) -> dict[str, Any]:
+    record_id = _clean_int(payload.get("id"), "记录ID")
+    if record_id is None:
+        raise InputError("缺少记录ID")
+    data = _failure_payload(payload)
+    with connect() as conn:
+        with conn.cursor() as cur:
+            ensure_failure_table(cur)
+            cur.execute(
+                """
+                UPDATE actual_failure_record
+                SET record_date = %s, issue_no = %s, rule_strategy = %s,
+                    recommended_rule = %s, actual_rule = %s
+                WHERE id = %s
+                """,
+                (
+                    data["record_date"],
+                    data["issue_no"],
+                    data["rule_strategy"],
+                    data["recommended_rule"],
+                    data["actual_rule"],
+                    record_id,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise InputError(f"记录不存在或内容未变化：id={record_id}")
+        conn.commit()
+    return {"id": record_id, **data}
+
+
+def delete_failure_rows(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_ids = payload.get("ids")
+    if raw_ids is None and payload.get("id") is not None:
+        raw_ids = [payload.get("id")]
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise InputError("请提供要删除的记录 id 或 ids 列表")
+    ids = []
+    for item in raw_ids:
+        value = _clean_int(item, "记录ID")
+        if value is None:
+            raise InputError("记录ID不能为空")
+        ids.append(value)
+    placeholders = ",".join(["%s"] * len(ids))
+    with connect() as conn:
+        with conn.cursor() as cur:
+            ensure_failure_table(cur)
+            cur.execute(f"DELETE FROM actual_failure_record WHERE id IN ({placeholders})", ids)
+            deleted = cur.rowcount
+        conn.commit()
+    return {"deleted": int(deleted or 0), "ids": ids}
+
+
 SERVICE_INFO = {
     "service": "lottery-analyzer",
     "mode": "api-only",
@@ -1536,6 +1760,14 @@ SERVICE_INFO = {
         "GET  /api/batch/status?job_id=",
         "GET  /api/batch/result?job_id=",
         "GET  /api/batch/saved?date=",
+        "GET  /api/failure/list",
+        "POST /api/failure/create|update|delete",
+    ],
+    "failure_filters": [
+        "keyword（模糊匹配 期号 / 推荐规则 / 实际下注规则）",
+        "rule_strategy（一同 / 二同 / 三同）",
+        "date_from + date_to（日期区间）",
+        "page + size（分页）",
     ],
     "batch_saved_filters": [
         "date / date_start + date_end",
@@ -1591,6 +1823,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self.send_json(500, {"detail": f"server error: {exc}"})
             return
+        if path.startswith("/api/failure/"):
+            try:
+                query = parse_qs(parsed.query)
+                if path == "/api/failure/list":
+                    self.send_json(200, query_failure_rows(query))
+                    return
+                self.send_error(404)
+            except InputError as exc:
+                self.send_json(400, {"detail": str(exc)})
+            except pymysql.MySQLError as exc:
+                self.send_json(502, {"detail": f"database error: {exc}"})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json(500, {"detail": f"server error: {exc}"})
+            return
         self.send_json(404, {"detail": f"not found: {path}"})
 
     def do_POST(self):
@@ -1623,6 +1869,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/batch/save":
                 self.send_json(200, {"saved": save_batch_job(str(payload.get("job_id", "")))})
+                return
+            if path == "/api/failure/create":
+                self.send_json(200, create_failure_row(payload))
+                return
+            if path == "/api/failure/update":
+                self.send_json(200, update_failure_row(payload))
+                return
+            if path == "/api/failure/delete":
+                self.send_json(200, delete_failure_rows(payload))
                 return
             self.send_error(404)
         except InputError as exc:

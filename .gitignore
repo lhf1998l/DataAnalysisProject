@@ -14,3 +14,12 @@ batch_*.csv
 
 # 工作数据 / 调试临时文件
 .workbuddy/
+
+# 依赖与构建产物（本地保留，仅从 git 忽略）
+lottery-frontend/node_modules/
+lottery-backend/target/
+lottery-frontend/dist/
+
+# IDE / 工具本地配置
+lottery-backend/.idea/
+.claude/

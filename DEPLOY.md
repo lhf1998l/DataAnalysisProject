@@ -89,6 +89,11 @@ ufw reload
 cd /opt/lottery
 ```
 
+前端静态资源已改为**宿主机预构建**：`lottery-frontend/Dockerfile` 只做 `nginx:1.27-alpine` + `COPY dist /usr/share/nginx/html`，
+不再在容器内执行 `npm ci` / `npm run build`（避免每次部署因 npm 源慢卡十几分钟）。因此更新前端时先在
+`lottery-frontend/` 目录执行 `npm ci && npm run build` 生成 `dist/`，再执行下面的命令；`dist/` 被 `.gitignore` 忽略，
+需随部署一并传到服务器对应目录。
+
 直接启动:
 
 ```bash

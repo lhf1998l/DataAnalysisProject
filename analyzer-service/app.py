@@ -1762,6 +1762,8 @@ SERVICE_INFO = {
         "GET  /api/batch/saved?date=",
         "GET  /api/failure/list",
         "POST /api/failure/create|update|delete",
+        "GET  /api/daily/preview?date=YYYY-MM-DD&scope=full|standard",
+        "GET  /api/daily/export?date=YYYY-MM-DD&scope=full|standard (XLS 下载)",
     ],
     "failure_filters": [
         "keyword（模糊匹配 期号 / 推荐规则 / 实际下注规则）",
@@ -1837,6 +1839,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self.send_json(500, {"detail": f"server error: {exc}"})
             return
+        if path.startswith("/api/daily/"):
+            try:
+                import daily_fetch
+
+                query = parse_qs(parsed.query)
+                date_str = query.get("date", [""])[0]
+                scope = query.get("scope", ["full"])[0]
+                if path == "/api/daily/preview":
+                    self.send_json(200, daily_fetch.preview_day(date_str, scope))
+                    return
+                if path == "/api/daily/export":
+                    rows = daily_fetch.fetch_day(date_str, scope)
+                    tag = daily_fetch.validate_date(date_str).replace("-", "")
+                    self.send_xls(
+                        200,
+                        daily_fetch.build_xls_xml(rows),
+                        f"df_pk10_{tag}.xls",
+                        len(rows),
+                        rows[0]["issue_no"] if rows else "",
+                        rows[-1]["issue_no"] if rows else "",
+                    )
+                    return
+                self.send_error(404)
+            except ValueError as exc:
+                self.send_json(400, {"detail": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json(502, {"detail": f"daily fetch error: {exc}"})
+            return
         self.send_json(404, {"detail": f"not found: {path}"})
 
     def do_POST(self):
@@ -1892,6 +1922,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_xls(
+        self,
+        status: int,
+        xml_text: str,
+        filename: str,
+        row_count: int,
+        first_issue: str,
+        last_issue: str,
+    ) -> None:
+        body = xml_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/vnd.ms-excel; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Row-Count", str(row_count))
+        self.send_header("X-First-Issue", first_issue)
+        self.send_header("X-Last-Issue", last_issue)
         self.end_headers()
         self.wfile.write(body)
 

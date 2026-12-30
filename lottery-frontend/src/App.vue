@@ -44,6 +44,10 @@
             <el-icon><Warning /></el-icon>
             <span>实际失败记录</span>
           </el-menu-item>
+          <el-menu-item index="dailyFetch">
+            <el-icon><Download /></el-icon>
+            <span>按日期抓取入库</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -673,6 +677,18 @@
           <ActualFailure />
         </section>
 
+        <section v-else-if="activeTab === 'dailyFetch'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">按日期抓取入库</h2>
+              <p class="page-subtitle">
+                选择开奖日期，从开奖历史接口拉取该日数据，按现有 XLS 模板下载，或直接调用现有导入接口写入数据库。
+              </p>
+            </div>
+          </div>
+          <DailyFetch />
+        </section>
+
         <section v-else>
           <div class="page-header">
             <div>
@@ -808,12 +824,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Document, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload, Warning } from '@element-plus/icons-vue'
+import { DataAnalysis, Delete, Document, Download, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload, Warning } from '@element-plus/icons-vue'
 import Top5Analysis from './components/Top5Analysis.vue'
 import ChaseStrategy from './components/ChaseStrategy.vue'
 import BatchChase from './components/BatchChase.vue'
 import BatchRecords from './components/BatchRecords.vue'
 import ActualFailure from './components/ActualFailure.vue'
+import DailyFetch from './components/DailyFetch.vue'
 
 const formatCurrentDate = () => {
   const now = new Date()

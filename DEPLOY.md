@@ -275,7 +275,7 @@ http://你的服务器IP/
 ## 13. 分析服务（analyzer）
 
 `analyzer-service/` 是一个独立的 Python 服务，**只提供接口、不含任何页面**——所有界面统一在主应用
-（`lottery-frontend`）里，对应「单期Top5」「6期追号策略」「批量追号统计」三个页面。
+（`lottery-frontend`）里，对应「单期Top5」「6期追号策略」「批量追号统计」「已落库记录」「实际失败记录」「按日期抓取入库」等页面。
 
 接口清单:
 
@@ -283,7 +283,19 @@ http://你的服务器IP/
 - `POST /api/strategy`: 6期追号策略
 - `POST /api/batch/run` / `POST /api/batch/save`、`GET /api/batch/status|result|saved`: 批量追号统计
 - `GET /api/failure/list`、`POST /api/failure/create|update|delete`: 实际失败记录（手动录入的 CRUD）
+- `GET /api/daily/preview?date=YYYY-MM-DD&scope=full|standard`: 按日期预览拉取条数与首尾期号
+- `GET /api/daily/export?date=YYYY-MM-DD&scope=full|standard`: 按日期拉取并下载 Excel 2003 XML（`.xls`）
 - `GET /health`: 健康检查，返回服务信息与接口清单（`GET /` 同义）
+
+按日期抓取入库（主应用侧边栏第 10 项）：
+
+- 数据源为 `m.366829.com:8760` 大发PK10 开奖历史接口（`daily_fetch.py`，通过 `curl` 子进程调用，
+  镜像内已安装 `curl`），响应为 base64(gzip(JSON))，纯 HTTP、不依赖无头浏览器。
+- `scope=full` 拉取全天 1440 期；`scope=standard` 仅保留序号 040~1319（1280 期，与历史库口径一致）。
+  期号格式：序号 <1000 输出 11 位，>=1000 输出 12 位。
+- 生成的 XLS 三列 `ID / 期号 / 开奖号`，与 `/api/lottery/import` 模板一致；前端「下载并导入数据库」
+  直接把该文件 multipart 提交到现有导入接口。可用 `DAILY_SOURCE_BASE` / `DAILY_GAME_ID` / `DAILY_CURL_BIN`
+  环境变量覆盖数据源。
 
 批量追号统计的落库行为：
 

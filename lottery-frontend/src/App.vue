@@ -48,6 +48,10 @@
             <el-icon><Download /></el-icon>
             <span>按日期抓取入库</span>
           </el-menu-item>
+          <el-menu-item index="monthlyRebuild">
+            <el-icon><Calendar /></el-icon>
+            <span>按月重建数据</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -689,6 +693,18 @@
           <DailyFetch />
         </section>
 
+        <section v-else-if="activeTab === 'monthlyRebuild'">
+          <div class="page-header">
+            <div>
+              <h2 class="page-title">按月重建数据</h2>
+              <p class="page-subtitle">
+                选择月份与写入目标，逐日拉取开奖数据并分别写入 lottery_record 与 dynamic_analysis_record，带实时进度与逐日结果。
+              </p>
+            </div>
+          </div>
+          <MonthlyRebuild />
+        </section>
+
         <section v-else>
           <div class="page-header">
             <div>
@@ -824,13 +840,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Document, Download, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload, Warning } from '@element-plus/icons-vue'
+import { Calendar, DataAnalysis, Delete, Document, Download, Histogram, Operation, Plus, Refresh, Tickets, TrendCharts, Trophy, Aim, Upload, Warning } from '@element-plus/icons-vue'
 import Top5Analysis from './components/Top5Analysis.vue'
 import ChaseStrategy from './components/ChaseStrategy.vue'
 import BatchChase from './components/BatchChase.vue'
 import BatchRecords from './components/BatchRecords.vue'
 import ActualFailure from './components/ActualFailure.vue'
 import DailyFetch from './components/DailyFetch.vue'
+import MonthlyRebuild from './components/MonthlyRebuild.vue'
 
 const formatCurrentDate = () => {
   const now = new Date()

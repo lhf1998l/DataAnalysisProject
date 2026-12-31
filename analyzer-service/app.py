@@ -1764,6 +1764,8 @@ SERVICE_INFO = {
         "POST /api/failure/create|update|delete",
         "GET  /api/daily/preview?date=YYYY-MM-DD&scope=full|standard",
         "GET  /api/daily/export?date=YYYY-MM-DD&scope=full|standard (XLS 下载)",
+        "POST /api/monthly/run",
+        "GET  /api/monthly/status?job_id=",
     ],
     "failure_filters": [
         "keyword（模糊匹配 期号 / 推荐规则 / 实际下注规则）",
@@ -1839,6 +1841,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self.send_json(500, {"detail": f"server error: {exc}"})
             return
+        if path.startswith("/api/monthly/"):
+            try:
+                import monthly_rebuild
+
+                query = parse_qs(parsed.query)
+                if path == "/api/monthly/status":
+                    self.send_json(200, monthly_rebuild.get_job(query.get("job_id", [""])[0]))
+                    return
+                self.send_error(404)
+            except ValueError as exc:
+                self.send_json(400, {"detail": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self.send_json(500, {"detail": f"monthly status error: {exc}"})
+            return
         if path.startswith("/api/daily/"):
             try:
                 import daily_fetch
@@ -1900,6 +1916,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/batch/save":
                 self.send_json(200, {"saved": save_batch_job(str(payload.get("job_id", "")))})
                 return
+            if path == "/api/monthly/run":
+                import monthly_rebuild
+
+                self.send_json(202, {"job_id": monthly_rebuild.start_monthly_job(payload)})
+                return
             if path == "/api/failure/create":
                 self.send_json(200, create_failure_row(payload))
                 return
@@ -1911,6 +1932,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_error(404)
         except InputError as exc:
+            self.send_json(400, {"detail": str(exc)})
+        except ValueError as exc:
             self.send_json(400, {"detail": str(exc)})
         except pymysql.MySQLError as exc:
             self.send_json(502, {"detail": f"database error: {exc}"})

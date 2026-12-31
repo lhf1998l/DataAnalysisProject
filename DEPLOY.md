@@ -280,7 +280,7 @@ http://你的服务器IP/
 ## 13. 分析服务（analyzer）
 
 `analyzer-service/` 是一个独立的 Python 服务，**只提供接口、不含任何页面**——所有界面统一在主应用
-（`lottery-frontend`）里，对应「单期Top5」「6期追号策略」「批量追号统计」「已落库记录」「实际失败记录」「按日期抓取入库」等页面。
+（`lottery-frontend`）里，对应「单期Top5」「6期追号策略」「批量追号统计」「已落库记录」「实际失败记录」「按日期抓取入库」「按月重建数据」等页面。
 
 接口清单:
 
@@ -290,6 +290,7 @@ http://你的服务器IP/
 - `GET /api/failure/list`、`POST /api/failure/create|update|delete`: 实际失败记录（手动录入的 CRUD）
 - `GET /api/daily/preview?date=YYYY-MM-DD&scope=full|standard`: 按日期预览拉取条数与首尾期号
 - `GET /api/daily/export?date=YYYY-MM-DD&scope=full|standard`: 按日期拉取并下载 Excel 2003 XML（`.xls`）
+- `POST /api/monthly/run`、`GET /api/monthly/status?job_id=`: 按月逐日重建任务（后台线程，按 job_id 查进度）
 - `GET /health`: 健康检查，返回服务信息与接口清单（`GET /` 同义）
 
 按日期抓取入库（主应用侧边栏第 10 项）：
@@ -301,6 +302,17 @@ http://你的服务器IP/
 - 生成的 XLS 三列 `ID / 期号 / 开奖号`，与 `/api/lottery/import` 模板一致；前端「下载并导入数据库」
   直接把该文件 multipart 提交到现有导入接口。可用 `DAILY_SOURCE_BASE` / `DAILY_GAME_ID` / `DAILY_CURL_BIN`
   环境变量覆盖数据源。
+
+按月重建数据（主应用侧边栏第 11 项，组件 `MonthlyRebuild.vue`）：
+
+- 选择月份（不允许未来月份）、口径（`standard` 1280 期/天 或 `full` 1440 期/天）与写入目标
+  `mode`：`both`（两张表都写）、`records`（只写 `lottery_record`）、`analysis`（只写 `dynamic_analysis_record`）。
+- 提交到 `POST /api/monthly/run` 后由 analyzer 后台线程逐日执行（每 2 秒轮询 `GET /api/monthly/status`），
+  关闭页面不中断；同时只允许一个任务运行，保留最近 20 个任务。
+- `records` / `both` 复用 `daily_fetch` 拉数并调用 `POST /api/lottery/import`；
+  `analysis` / `both` 调用 `POST /api/lottery/dynamic-rules/save-all` 重算当天 1~10 名变动规则分析。
+- Docker 部署默认走容器网络 `http://backend:8080`，宿主机运行可用 `MONTHLY_IMPORT_URL` /
+  `MONTHLY_SAVE_ALL_URL`（或 `REBUILD_IMPORT_URL` / `REBUILD_SAVE_ALL_URL`）覆盖。
 
 `analyzer-service/rebuild_2026.py`（批量重建 2026 全年数据）：
 

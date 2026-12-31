@@ -302,6 +302,15 @@ http://你的服务器IP/
   直接把该文件 multipart 提交到现有导入接口。可用 `DAILY_SOURCE_BASE` / `DAILY_GAME_ID` / `DAILY_CURL_BIN`
   环境变量覆盖数据源。
 
+`analyzer-service/rebuild_2026.py`（批量重建 2026 全年数据）：
+
+- 逐日调用 `daily_fetch` 拉数 → `POST /api/lottery/import` 导入底表 → `POST /api/lottery/dynamic-rules/save-all`
+  重算当天 1~10 名的变动规则分析；默认 `--scope standard`（040~1319，1280 行/天，与历史库口径一致），
+  `--scope full` 可拉全天 1440 期。
+- 支持断点续跑（`rebuild_2026.done`）、失败重试与失败清单（`rebuild_2026.failed`）、`--dry-run` 只拉数不入库。
+- 服务器后台执行：`nohup python3 rebuild_2026.py > rebuild_2026.log 2>&1 &`；
+  接口地址可用 `REBUILD_IMPORT_URL` / `REBUILD_SAVE_ALL_URL` 覆盖（默认走 nginx 的 `http://127.0.0.1`）。
+
 批量追号统计的落库行为：
 
 - `POST /api/batch/run` 默认 `auto_save=true`，统计跑完自动写入 `chase_batch_result`，
